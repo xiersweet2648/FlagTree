@@ -1,6 +1,10 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
+#endif
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/PatternMatch.h"
@@ -19,24 +23,14 @@ using namespace mlir::triton::gpu;
 using mlir::LLVM::NVIDIA::lowerLdStMatrix;
 
 constexpr int kPtrBitWidth = 64;
-struct ConvertLayoutOpSwizzlingConversion
-    : public ConvertOpToLLVMPattern<triton::gpu::ConvertLayoutOp> {
+struct ConvertLayoutSwizzlingLowering {
+  LLVMTypeConverter *typeConverter;
   const NVIDIA::TargetInfo &targetInfo;
 
-  explicit ConvertLayoutOpSwizzlingConversion(
-      LLVMTypeConverter &typeConverter, const NVIDIA::TargetInfo &targetInfo,
-      PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
-  }
-
-  LogicalResult
-  matchAndRewrite(ConvertLayoutOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    MLIRContext *ctx = op.getContext();
-
-    const auto &shape = op.getType().getShape();
-    auto srcTy = op.getSrc().getType();
-    auto dstTy = op.getType();
+  LogicalResult lower(Operation *op, Value src, RankedTensorType srcTy,
+                      RankedTensorType dstTy,
+                      ConversionPatternRewriter &rewriter) const {
+    MLIRContext *ctx = op->getContext();
 
     LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
     LinearLayout srcLayout = toLinearLayout(srcTy);
@@ -52,7 +46,7 @@ struct ConvertLayoutOpSwizzlingConversion
     auto dims = conversion.getInDimNames();
     if (!llvm::is_contained(dims, kBlock) &&
         cvtNeedsSharedMemory(srcTy, dstTy)) {
-      auto loc = op.getLoc();
+      auto loc = op->getLoc();
       // Remove the kBlock dimension from the layout as it's the identity in the
       // cvt
       srcLayout = srcLayout.sublayout({kReg, kLane, kWarp},
@@ -60,15 +54,15 @@ struct ConvertLayoutOpSwizzlingConversion
       dstLayout = dstLayout.sublayout({kReg, kLane, kWarp},
                                       to_vector(dstLayout.getOutDimNames()));
 
-      auto llvmElemTy = getTypeConverter()->convertType(srcTy.getElementType());
+      auto llvmElemTy = typeConverter->convertType(srcTy.getElementType());
       auto smemBase = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo,
-                                                op.getOperation());
-      auto inVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
+                                                op);
+      auto inVals = unpackLLElements(loc, src, rewriter);
       auto outVals = transferWithinBlockSwizzling(
           loc, rewriter, srcLayout, dstLayout, inVals, llvmElemTy, smemBase);
 
       Value result =
-          packLLElements(loc, getTypeConverter(), outVals, rewriter, dstTy);
+          packLLElements(loc, typeConverter, outVals, rewriter, dstTy);
       rewriter.replaceOp(op, result);
       return success();
     }
@@ -217,38 +211,23 @@ struct ConvertLayoutOpSwizzlingConversion
     return outVals;
   }
 
-  LogicalResult
-  transferWithinBlockSwizzling(ConvertLayoutOp op, Value src,
-                               ConversionPatternRewriter &rewriter) const {
-    auto loc = op.getLoc();
-    auto *ctx = op.getContext();
-    auto srcTy = op.getSrc().getType();
-    auto dstTy = op.getType();
+};
 
-    // Remove the kBlock dimension from the layout as it's the identity in the
-    // cvt
-    auto srcLayout = toLinearLayout(srcTy);
-    auto dstLayout = toLinearLayout(dstTy);
-    auto kReg = str_attr("register");
-    auto kLane = str_attr("lane");
-    auto kWarp = str_attr("warp");
-    srcLayout = srcLayout.sublayout({kReg, kLane, kWarp},
-                                    to_vector(srcLayout.getOutDimNames()));
-    dstLayout = dstLayout.sublayout({kReg, kLane, kWarp},
-                                    to_vector(dstLayout.getOutDimNames()));
+struct ConvertLayoutOpSwizzlingConversion
+    : public ConvertOpToLLVMPattern<triton::gpu::ConvertLayoutOp> {
+  ConvertLayoutOpSwizzlingConversion(LLVMTypeConverter &converter,
+                                     const NVIDIA::TargetInfo &targetInfo,
+                                     PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), lowering{&converter, targetInfo} {}
 
-    auto llvmElemTy = getTypeConverter()->convertType(srcTy.getElementType());
-    auto smemBase =
-        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
-    auto inVals = unpackLLElements(loc, src, rewriter);
-    auto outVals = transferWithinBlockSwizzling(
-        loc, rewriter, srcLayout, dstLayout, inVals, llvmElemTy, smemBase);
-
-    Value result =
-        packLLElements(loc, getTypeConverter(), outVals, rewriter, dstTy);
-    rewriter.replaceOp(op, result);
-    return success();
+  LogicalResult matchAndRewrite(
+      ConvertLayoutOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    return lowering.lower(op, adaptor.getSrc(), op.getSrc().getType(), op.getType(),
+                          rewriter);
   }
+
+  ConvertLayoutSwizzlingLowering lowering;
 };
 
 struct ConvertLayoutOpConversion
@@ -381,6 +360,18 @@ void mlir::triton::NVIDIA::populateConvertLayoutOpToLLVMPatterns(
   // optimized or cross CTA cases
   patterns.add<ConvertLayoutOpConversion, ConvertLayoutOpSwizzlingConversion>(
       typeConverter, targetInfo, benefit.getBenefit() + 1);
+#ifdef __FLAGTREE_COMMON_IR__
+  warp::populateWarpIRToLLVMConvertLayoutPatterns(
+      typeConverter, patterns, benefit.getBenefit() + 1,
+      [lowering = ConvertLayoutSwizzlingLowering{&typeConverter, targetInfo}](
+          warp::ConvertLayoutOp op, warp::ConvertLayoutOp::Adaptor adaptor,
+          ConversionPatternRewriter &rewriter) {
+        auto srcTy = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getSrc().getType()));
+        auto dstTy = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+        return lowering.lower(op, adaptor.getSrc(), srcTy, dstTy, rewriter);
+      });
+#endif
   mlir::triton::populateConvertLayoutOpToLLVMPatterns(typeConverter, targetInfo,
                                                       patterns, benefit);
 }

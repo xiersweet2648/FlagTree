@@ -3,6 +3,9 @@
 #include <memory>
 
 #include "Allocation.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#endif
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -119,9 +122,17 @@ getNvidiaAllocationAnalysisScratchSizeFn(TargetInfoBase &targetInfo) {
         return 0;
 #endif
     }
-    if (auto cvtOp = dyn_cast<triton::gpu::ConvertLayoutOp>(op)) {
-      auto srcTy = cvtOp.getSrc().getType();
-      auto dstTy = cvtOp.getType();
+    if (isa<triton::gpu::ConvertLayoutOp>(op)
+#ifdef __FLAGTREE_COMMON_IR__
+        || isa<triton::warp::ConvertLayoutOp>(op)
+#endif
+    ) {
+      auto srcTy = cast<RankedTensorType>(op->getOperand(0).getType());
+      auto dstTy = cast<RankedTensorType>(op->getResult(0).getType());
+#ifdef __FLAGTREE_COMMON_IR__
+      srcTy = triton::warp::asBlockedTensorType(srcTy);
+      dstTy = triton::warp::asBlockedTensorType(dstTy);
+#endif
       if (!cvtNeedsSharedMemory(srcTy, dstTy))
         return 0;
       // In cuda we always swizzle

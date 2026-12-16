@@ -5,6 +5,9 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "CommonIRToTTGIR/Passes.h"
 #include "mlir-ext/Conversion/CommonIRToWarpIR/Passes.h"
+namespace mlir::triton::warp {
+std::unique_ptr<Pass> createWarpLayoutOptimizationPass(bool toWarp);
+}
 #endif
 #include "cublas_instance.h"
 #include "mlir/Pass/PassManager.h"
@@ -105,6 +108,12 @@ void init_triton_nvidia_passes_commonir(py::module &&m) {
 }
 
 void init_triton_nvidia_passes_warpir(py::module &&m) {
+  m.def("add_prepare_layout_optimization", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::warp::createWarpLayoutOptimizationPass(false));
+  });
+  m.def("add_finalize_layout_optimization", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::warp::createWarpLayoutOptimizationPass(true));
+  });
   m.def("add_to_warpir",
         [](mlir::PassManager &pm, const std::string &target, int numWarps,
            int threadsPerWarp, int numCTAs) {

@@ -24,6 +24,9 @@
  */
 
 #include "triton/Analysis/Membar.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#endif
 #ifdef __TLE__
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "tle/dialect/include/IR/Dialect.h"
@@ -644,9 +647,17 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
     // the internal shared-memory write and read phases. For these ops, we must
     // not globally clear pending dependencies.
     bool isWarpSync = false;
-    if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(op)) {
-      auto srcTy = cast<RankedTensorType>(cvt.getSrc().getType());
-      auto dstTy = cast<RankedTensorType>(cvt.getType());
+    if (isa<triton::gpu::ConvertLayoutOp>(op)
+#ifdef __FLAGTREE_COMMON_IR__
+        || isa<triton::warp::ConvertLayoutOp>(op)
+#endif
+    ) {
+      auto srcTy = cast<RankedTensorType>(op->getOperand(0).getType());
+      auto dstTy = cast<RankedTensorType>(op->getResult(0).getType());
+#ifdef __FLAGTREE_COMMON_IR__
+      srcTy = triton::warp::asBlockedTensorType(srcTy);
+      dstTy = triton::warp::asBlockedTensorType(dstTy);
+#endif
       auto srcLayout = triton::gpu::toLinearLayout(srcTy);
       auto dstLayout = triton::gpu::toLinearLayout(dstTy);
       isWarpSync = mlir::isCvtWarpSync(srcLayout, dstLayout);
