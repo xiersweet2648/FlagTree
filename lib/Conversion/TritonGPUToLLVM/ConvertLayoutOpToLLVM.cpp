@@ -24,10 +24,6 @@
  */
 
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
-#ifdef __FLAGTREE_COMMON_IR__
-#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
-#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
-#endif
 #include "mlir/Support/LogicalResult.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
@@ -51,16 +47,24 @@ using namespace mlir::triton::gpu;
 using TranspositionInfo = DecomposedWarpConversion::TranspositionInfo;
 
 constexpr int kPtrBitWidth = 64;
-struct ConvertLayoutLowering {
-  LLVMTypeConverter *typeConverter;
+struct ConvertLayoutOpConversion
+    : public ConvertOpToLLVMPattern<ConvertLayoutOp> {
   const TargetInfoBase &targetInfo;
+
+  explicit ConvertLayoutOpConversion(LLVMTypeConverter &typeConverter,
+                                     const TargetInfoBase &targetInfo,
+                                     PatternBenefit benefit = 1)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
 
 #ifdef __FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__
   LogicalResult
-  lower(Operation *op, Value src, RankedTensorType srcTy, RankedTensorType dstTy,
-        ConversionPatternRewriter &rewriter) const {
-    MLIRContext *ctx = op->getContext();
+  matchAndRewrite(ConvertLayoutOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    MLIRContext *ctx = op.getContext();
 
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
 
     LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
 
@@ -73,28 +77,31 @@ struct ConvertLayoutLowering {
     // Test locality after choosing broadcast copies, before the shared-memory
     // fallback: warp/block coordinates may select lanes within the same warp.
     if (conversion.getNumInDims() == 0) {
-      rewriter.replaceOp(op, src);
+      rewriter.replaceOp(op, adaptor.getSrc());
       return success();
     }
     auto dims = conversion.getInDimNames();
     if (conversion.getNumInDims() == 1 && llvm::is_contained(dims, kRegister))
-      return transferWithinThread(op, conversion, src, srcTy, dstTy, rewriter);
+      return transferWithinThread(op, conversion, adaptor, rewriter);
     if (cvtNeedsWarpShuffle(srcTy, dstTy))
-      return transferWithinWarp(op, src, srcTy, dstTy, rewriter);
+      return transferWithinWarp(op, adaptor, rewriter);
     // FlagTree adaptation for triton/pull/11646.
     // Keep the existing cross-CTA diagnostic and shared-memory fallback.
     if (llvm::is_contained(dims, kBlock))
       return rewriter.notifyMatchFailure(
           op, "NYI: Transfer between different CTAs");
-    transferWithinBlockSwizzling(op, src, srcTy, dstTy, rewriter);
+    transferWithinBlockSwizzling(op, adaptor.getSrc(), rewriter);
     return success();
   }
 #else  // __FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__
   LogicalResult
-  lower(Operation *op, Value src, RankedTensorType srcTy, RankedTensorType dstTy,
-        ConversionPatternRewriter &rewriter) const {
-    MLIRContext *ctx = op->getContext();
+  matchAndRewrite(ConvertLayoutOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    MLIRContext *ctx = op.getContext();
 
+    const auto &shape = op.getType().getShape();
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
 
     LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
     LinearLayout srcLayout = toLinearLayout(srcTy);
@@ -116,47 +123,49 @@ struct ConvertLayoutLowering {
     } else if (llvm::is_contained(dims, kWarp)) {
       // Case 2: Transfer between values in the same CTA, in which case we move
       //         values through shared memory.
-      transferWithinBlockSwizzling(op, src, srcTy, dstTy, rewriter);
+      transferWithinBlockSwizzling(op, adaptor.getSrc(), rewriter);
       return success();
     } else if (llvm::is_contained(dims, kLane)) {
       // Case 3. Transfer between values in the same warp, in which case we try
       //         to move values using warp shuffles, though if the pattern is
       //         expensive enough we fall back to using shared memory
       if (cvtNeedsWarpShuffle(srcTy, dstTy))
-        return transferWithinWarp(op, src, srcTy, dstTy, rewriter);
+        return transferWithinWarp(op, adaptor, rewriter);
 
-      transferWithinBlockSwizzling(op, src, srcTy, dstTy, rewriter);
+      transferWithinBlockSwizzling(op, adaptor.getSrc(), rewriter);
       return success();
     } else if (llvm::is_contained(dims, kRegister)) {
       // Case 4. Transfer between values in the same thread, in which case we
-      //         simply reorder the elements of src.
-      return transferWithinThread(op, conversion, src, srcTy, dstTy, rewriter);
+      //         simply reorder the elements of adaptor.getSrc().
+      return transferWithinThread(op, conversion, adaptor, rewriter);
     } else {
       // Cast 5. The two layouts are equivalent. We should probably remove
       // these in RemoveLayoutConversion.
-      rewriter.replaceOp(op, src);
+      rewriter.replaceOp(op, adaptor.getSrc());
       return success();
     }
   }
 #endif // __FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__
 
   LogicalResult
-  transferWithinThread(Operation *op, const LinearLayout &conversion, Value src,
-                       RankedTensorType srcTy, RankedTensorType dstTy,
+  transferWithinThread(ConvertLayoutOp op, const LinearLayout &conversion,
+                       OpAdaptor adaptor,
                        ConversionPatternRewriter &rewriter) const {
-    MLIRContext *ctx = op->getContext();
-    auto loc = op->getLoc();
+    MLIRContext *ctx = op.getContext();
+    auto loc = op.getLoc();
     StringAttr kRegister = str_attr("register");
-    assert(!cvtNeedsSharedMemory(srcTy, dstTy));
+    assert(!cvtNeedsSharedMemory(op.getSrc().getType(), op.getType()));
 
-    auto inVals = unpackLLElements(loc, src, rewriter);
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
+    auto inVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
     SmallVector<Value> outVals(conversion.getInDimSize(kRegister));
     for (int i = 0; i < outVals.size(); i++) {
       auto srcIdx = conversion.apply({{kRegister, i}}).begin()->second;
       outVals[i] = inVals[srcIdx];
     }
-    Value result = packLLElements(loc, typeConverter, outVals, rewriter,
-                                  dstTy);
+    Value result = packLLElements(loc, getTypeConverter(), outVals, rewriter,
+                                  op.getType());
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -280,11 +289,12 @@ struct ConvertLayoutLowering {
     return outVals;
   }
 
-  void transferWithinBlockSwizzling(Operation *op, Value src,
-                                    RankedTensorType srcTy, RankedTensorType dstTy,
+  void transferWithinBlockSwizzling(ConvertLayoutOp op, Value src,
                                     ConversionPatternRewriter &rewriter) const {
-    auto loc = op->getLoc();
-    auto *ctx = op->getContext();
+    auto loc = op.getLoc();
+    auto *ctx = op.getContext();
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
 
     // Remove the kBlock dimension from the layout as it's the identity in the
     // cvt
@@ -298,30 +308,31 @@ struct ConvertLayoutLowering {
     dstLayout = dstLayout.sublayout({kReg, kLane, kWarp},
                                     to_vector(dstLayout.getOutDimNames()));
 
-    auto llvmElemTy = typeConverter->convertType(srcTy.getElementType());
+    auto llvmElemTy = getTypeConverter()->convertType(srcTy.getElementType());
     auto smemBase =
-        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
+        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
     auto inVals = unpackLLElements(loc, src, rewriter);
     auto outVals = transferWithinBlockSwizzlingImpl(
         loc, rewriter, srcLayout, dstLayout, inVals, llvmElemTy, smemBase);
 
     Value result =
-        packLLElements(loc, typeConverter, outVals, rewriter, dstTy);
+        packLLElements(loc, getTypeConverter(), outVals, rewriter, dstTy);
     rewriter.replaceOp(op, result);
   }
 
   // Use warp shuffles to implement a layout conversion where data only needs to
   // be moved within warps.
 #ifdef __FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__
-  LogicalResult transferWithinWarp(Operation *op, Value src,
-                                   RankedTensorType srcTy, RankedTensorType dstTy,
+  LogicalResult transferWithinWarp(ConvertLayoutOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
-    auto loc = op->getLoc();
-    auto *ctx = op->getContext();
+    auto loc = op.getLoc();
+    auto *ctx = op.getContext();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
     StringAttr kReg = str_attr("register");
     StringAttr kLane = str_attr("lane");
-    auto elemTy = typeConverter->convertType(srcTy.getElementType());
+    auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
     int bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
 
     // Triton main: triton/pull/11646.
@@ -351,7 +362,7 @@ struct ConvertLayoutLowering {
     // Here, R denotes the number of 32-bit registers in use after packing (or
     // splitting, if applied to 64-bit types or pointers), and in the `Swap`
     // method, `m` denotes the number of mixed transpositions passed in.
-    auto inVals = unpackLLElements(loc, src, rewriter);
+    auto inVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
 
     // FlagTree adaptation for triton/pull/11646.
     // Keep FlagTree unpacking and register-broadcast removal helpers.
@@ -464,8 +475,8 @@ struct ConvertLayoutLowering {
     if (!removeBroadcastDst.isIdentity())
       outVals = broadcastAs(outVals, dstLayout);
 
-    Value result = packLLElements(loc, typeConverter, outVals, rewriter,
-                                  dstTy);
+    Value result = packLLElements(loc, getTypeConverter(), outVals, rewriter,
+                                  op.getType());
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -587,15 +598,16 @@ struct ConvertLayoutLowering {
     return vals;
   }
 #else  // __FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__
-  LogicalResult transferWithinWarp(Operation *op, Value src,
-                                   RankedTensorType srcTy, RankedTensorType dstTy,
+  LogicalResult transferWithinWarp(ConvertLayoutOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
-    auto loc = op->getLoc();
-    auto *ctx = op->getContext();
+    auto loc = op.getLoc();
+    auto *ctx = op.getContext();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
     StringAttr kReg = str_attr("register");
     StringAttr kLane = str_attr("lane");
-    auto elemTy = typeConverter->convertType(srcTy.getElementType());
+    auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
     int bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
 
     auto factors = getWarpLayoutConvertDecomposition(srcTy, dstTy, bitwidth);
@@ -623,7 +635,7 @@ struct ConvertLayoutLowering {
     // Here, R denotes the number of 32-bit registers in use after packing (or
     // splitting, if applied to 64-bit types or pointers), and in the `Swap`
     // method, `m` denotes the number of mixed transpositions passed in.
-    auto inVals = unpackLLElements(loc, src, rewriter);
+    auto inVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
 
     // To avoid unnecessary data movement, we remove any broadcasting in the
     // register dimension from the `inVals`.
@@ -739,8 +751,8 @@ struct ConvertLayoutLowering {
     if (!removeBroadcastDst.isIdentity())
       outVals = broadcastAs(outVals, dstLayout);
 
-    Value result = packLLElements(loc, typeConverter, outVals, rewriter,
-                                  dstTy);
+    Value result = packLLElements(loc, getTypeConverter(), outVals, rewriter,
+                                  op.getType());
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -921,38 +933,10 @@ struct ConvertLayoutLowering {
   }
 };
 
-struct ConvertLayoutOpConversion : public ConvertOpToLLVMPattern<ConvertLayoutOp> {
-  ConvertLayoutOpConversion(LLVMTypeConverter &converter,
-                            const TargetInfoBase &targetInfo, PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(converter, benefit), lowering{&converter, targetInfo} {}
-
-  LogicalResult matchAndRewrite(
-      ConvertLayoutOp op, OpAdaptor adaptor,
-      ConversionPatternRewriter &rewriter) const override {
-    return lowering.lower(op, adaptor.getSrc(), op.getSrc().getType(), op.getType(),
-                          rewriter);
-  }
-
-  ConvertLayoutLowering lowering;
-};
-
 } // namespace
 
 void mlir::triton::populateConvertLayoutOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
     RewritePatternSet &patterns, PatternBenefit benefit) {
   patterns.add<ConvertLayoutOpConversion>(typeConverter, targetInfo, benefit);
-#ifdef __FLAGTREE_COMMON_IR__
-  warp::populateWarpIRToLLVMConvertLayoutPatterns(
-      typeConverter, patterns, benefit,
-      [lowering = ConvertLayoutLowering{&typeConverter, targetInfo}](
-          warp::ConvertLayoutOp op, warp::ConvertLayoutOp::Adaptor adaptor,
-          ConversionPatternRewriter &rewriter) {
-        return lowering.lower(
-            op, adaptor.getSrc(),
-            warp::asBlockedTensorType(cast<RankedTensorType>(op.getSrc().getType())),
-            warp::asBlockedTensorType(cast<RankedTensorType>(op.getType())),
-            rewriter);
-      });
-#endif
 }

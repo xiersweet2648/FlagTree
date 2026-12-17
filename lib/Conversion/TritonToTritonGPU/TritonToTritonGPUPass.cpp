@@ -306,9 +306,7 @@ static bool hasWarpEncoding(Type type) {
 
 class WarpLayoutBridge : public OpConversionPattern<UnrealizedConversionCastOp> {
 public:
-  WarpLayoutBridge(TypeConverter &converter, MLIRContext *context,
-                   bool singleWarp)
-      : OpConversionPattern(converter, context), singleWarp(singleWarp) {}
+  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
   matchAndRewrite(UnrealizedConversionCastOp op, OpAdaptor adaptor,
@@ -321,16 +319,11 @@ public:
       return failure();
     if (input.getType() == resultType)
       rewriter.replaceOp(op, input);
-    else if (singleWarp)
-      rewriter.replaceOpWithNewOp<warp::ConvertLayoutOp>(op, resultType, input);
     else
       rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(op, resultType,
                                                                input);
     return success();
   }
-
-private:
-  bool singleWarp;
 };
 #endif
 
@@ -1324,8 +1317,7 @@ public:
         });
     // TTGIR passes need GPU layout interfaces on the tensors. Keep the warp
     // memory operations themselves until NVIDIA's LLVM dialect conversion.
-    target.addDynamicallyLegalOp<warp::LoadOp, warp::StoreOp,
-                                warp::ConvertLayoutOp>(
+    target.addDynamicallyLegalOp<warp::LoadOp, warp::StoreOp>(
         [&](Operation *op) { return typeConverter.isLegal(op); });
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
         [](UnrealizedConversionCastOp op) {
@@ -1342,11 +1334,9 @@ public:
     populateMathPatternsAndLegality(typeConverter, patterns, target);
     populateTritonPatterns(typeConverter, patterns, numCTAs);
 #ifdef __FLAGTREE_COMMON_IR__
-    patterns.add<GenericOpPattern<warp::LoadOp>, GenericOpPattern<warp::StoreOp>,
-                 GenericOpPattern<warp::ConvertLayoutOp>>(
+    patterns.add<GenericOpPattern<warp::LoadOp>,
+                 GenericOpPattern<warp::StoreOp>, WarpLayoutBridge>(
         typeConverter, context);
-    patterns.add<WarpLayoutBridge>(typeConverter, context,
-                                   numWarps == 1 && numCTAs == 1);
 #endif
     // TODO: can we use
     //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
@@ -1374,59 +1364,3 @@ public:
 };
 
 } // namespace
-
-#ifdef __FLAGTREE_COMMON_IR__
-namespace {
-template <bool ToWarp>
-class WarpLayoutOptimizationPass
-    : public mlir::PassWrapper<WarpLayoutOptimizationPass<ToWarp>,
-                               mlir::OperationPass<mlir::ModuleOp>> {
-public:
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(WarpLayoutOptimizationPass)
-
-  llvm::StringRef getArgument() const override {
-    return ToWarp ? "finalize-warp-layout-optimization"
-                  : "prepare-warp-layout-optimization";
-  }
-
-  void runOnOperation() override {
-    using namespace mlir;
-    namespace warp = triton::warp;
-    using NativeConvert = triton::gpu::ConvertLayoutOp;
-    using Source = std::conditional_t<ToWarp, NativeConvert, warp::ConvertLayoutOp>;
-    using Destination = std::conditional_t<ToWarp, warp::ConvertLayoutOp, NativeConvert>;
-    auto module = this->getOperation();
-    if constexpr (ToWarp) {
-      if (!module.walk([](Operation *op) {
-            return isa<warp::LoadOp, warp::StoreOp>(op)
-                       ? WalkResult::interrupt() : WalkResult::advance();
-          }).wasInterrupted())
-        return;
-    }
-    OpBuilder builder(module.getContext());
-    module.walk([&](Source op) {
-      if constexpr (ToWarp) {
-        if (triton::gpu::lookupNumWarps(op) != 1 ||
-            !warp::isSingleWarpLayout(cast<RankedTensorType>(op.getSrc().getType())) ||
-            !warp::isSingleWarpLayout(cast<RankedTensorType>(op.getType())))
-          return;
-      }
-      builder.setInsertionPoint(op);
-      auto replacement = builder.create<Destination>(
-          op.getLoc(), op.getType(), op.getSrc());
-      replacement->setDiscardableAttrs(op->getDiscardableAttrDictionary());
-      op.getResult().replaceAllUsesWith(replacement.getResult());
-      op.erase();
-    });
-  }
-};
-} // namespace
-
-namespace mlir::triton::warp {
-std::unique_ptr<Pass> createWarpLayoutOptimizationPass(bool toWarp) {
-  if (toWarp)
-    return std::make_unique<WarpLayoutOptimizationPass<true>>();
-  return std::make_unique<WarpLayoutOptimizationPass<false>>();
-}
-} // namespace mlir::triton::warp
-#endif

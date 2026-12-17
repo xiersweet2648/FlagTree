@@ -319,8 +319,6 @@ class CUDABackend(BaseBackend):
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
-        if COMMON_IR_ENABLED and opt.num_warps == 1 and opt.num_ctas == 1:
-            nvidia.passes.warpir.add_prepare_layout_optimization(pm)
         # flagtree tle raw
         tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)
         tle.raw_passes.add_tle_remove_redundant_copy(pm)
@@ -441,8 +439,6 @@ class CUDABackend(BaseBackend):
         if hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
-        if COMMON_IR_ENABLED and opt.num_warps == 1 and opt.num_ctas == 1:
-            nvidia.passes.warpir.add_finalize_layout_optimization(pm)
         pm.run(mod, 'make_ttgir')
         metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         # begin flagtree tle
