@@ -29,4 +29,5 @@ add_triton_library(TritonToTritonGPU
 
 if(FLAGTREE_COMMON_IR_ENABLED)
     target_link_libraries(TritonToTritonGPU PUBLIC WarpIRIR)
+    target_link_libraries(TritonToTritonGPU PRIVATE TritonAnalysis)
 endif()
