@@ -86,7 +86,7 @@ static constexpr bool kEnableStoreLayoutRematerialization = true;
 
 namespace {
 
-// WarpIR view ops follow the same layout propagation rules once their
+// WarpIR view and memory ops follow the same layout rules once their
 // encodings have been normalized at the TritonGPU boundary.
 template <typename... Ops>
 static bool isaLayoutOp(Operation *op) {
@@ -97,6 +97,14 @@ static bool isaLayoutOp(Operation *op) {
   }
   if constexpr ((std::is_same_v<Ops, BroadcastOp> || ...)) {
     if (isa<warp::BroadcastOp>(op))
+      return true;
+  }
+  if constexpr ((std::is_same_v<Ops, LoadOp> || ...)) {
+    if (isa<warp::LoadOp>(op))
+      return true;
+  }
+  if constexpr ((std::is_same_v<Ops, StoreOp> || ...)) {
+    if (isa<warp::StoreOp>(op))
       return true;
   }
 #endif
@@ -1505,13 +1513,13 @@ bool LayoutPropagation::proposalHasRiskyScalarSideOutput(
         if (!isa<RankedTensorType>(outType) &&
             (outType.isF16() || outType.isBF16())) {
           for (Operation *truncUser : truncOp.getOut().getUsers())
-            if (isa<StoreOp>(truncUser))
+            if (isaLayoutOp<StoreOp>(truncUser))
               return true;
         }
         continue;
       }
 
-      if (isa<StoreOp>(user))
+      if (isaLayoutOp<StoreOp>(user))
         continue;
 
       if (!(hasSameLayout(user) ||
@@ -2601,16 +2609,17 @@ LayoutPropagation::getDefiningOpConversionCost(Value value,
                ? 0
                : getValueConversionCost(src, encoding);
   }
-  if (isa<LoadOp>(defOp) && isExpensiveLoadOrStore(defOp))
+  const bool isLoad = isaLayoutOp<LoadOp>(defOp);
+  if (isLoad && isExpensiveLoadOrStore(defOp))
     return 0;
 
-  if (!(hasSameLayout(defOp) ||
+  if (!(isLoad || hasSameLayout(defOp) ||
         defOp->hasTrait<OpTrait::Elementwise>() ||
-        isaLayoutOp<LoadOp, ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
-            GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(defOp)))
+        isaLayoutOp<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+                    GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(defOp)))
     return 0;
 
-  Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
+  Attribute srcEncoding = isLoad ? encoding : inferSrcEncoding(defOp, encoding);
   if (!srcEncoding)
     return 0;
 
