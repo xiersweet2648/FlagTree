@@ -20,3 +20,7 @@ add_triton_library(TritonAnalysis
   GluonIR
   TritonNvidiaGPUIR
 )
+
+if(FLAGTREE_COMMON_IR_ENABLED)
+  target_link_libraries(TritonAnalysis PRIVATE WarpIRIR)
+endif()

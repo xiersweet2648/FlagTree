@@ -43,6 +43,7 @@
 #include "triton/Tools/LayoutUtils.h"
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Analysis/Utility.h"
 #endif
 
@@ -477,12 +478,13 @@ void populateMathPatternsAndLegality(TritonGPUTypeConverter &typeConverter,
 //
 // Triton patterns
 //
-struct TritonExpandDimsPattern
-    : public OpConversionPattern<triton::ExpandDimsOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename Op>
+struct ExpandDimsPattern : public OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  using Adaptor = typename Op::Adaptor;
 
   LogicalResult
-  matchAndRewrite(triton::ExpandDimsOp op, OpAdaptor adaptor,
+  matchAndRewrite(Op op, Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     // Type retType = op.getType());
     RankedTensorType argType =
@@ -517,20 +519,33 @@ struct TritonExpandDimsPattern
     }
     ctaLl = transposeLinearLayout(ctaLl, newOrder);
     auto retCTALayout = CTAEncodingAttr::get(ctx, std::move(ctaLl));
-    triton::gpu::BlockedEncodingAttr retEncoding =
-        triton::gpu::BlockedEncodingAttr::get(getContext(), retSizePerThread,
-                                              retThreadsPerWarp, retWarpsPerCTA,
-                                              retOrder, retCTALayout);
+    auto retEncoding = triton::gpu::BlockedEncodingAttr::get(
+        this->getContext(), retSizePerThread, retThreadsPerWarp, retWarpsPerCTA,
+        retOrder, retCTALayout);
     // convert operand to slice of return type
     Attribute newArgEncoding = triton::gpu::SliceEncodingAttr::get(
-        getContext(), op.getAxis(), retEncoding);
+        this->getContext(), op.getAxis(), retEncoding);
     RankedTensorType newArgType = argType.cloneWithEncoding(newArgEncoding);
     // construct new op
-    auto newSrc = triton::gpu::ConvertLayoutOp::create(
-        rewriter, op.getLoc(), newArgType, adaptor.getSrc());
-    addNamedAttrs(rewriter.replaceOpWithNewOp<triton::ExpandDimsOp>(
-                      op, newSrc, adaptor.getAxis()),
-                  adaptor.getAttributes());
+    Value newSrc = adaptor.getSrc();
+    if (argType != newArgType) {
+#ifdef __FLAGTREE_COMMON_IR__
+      // The native optimizer can eliminate a linear-layout-equivalent retag.
+      if (isa<warp::ExpandDimsOp>(op.getOperation()) &&
+          toLinearLayout(argType) != toLinearLayout(newArgType) &&
+          canKeepWarpLayout(op, argType, newArgType))
+        newSrc = warp::ConvertLayoutOp::create(rewriter, op.getLoc(), newArgType,
+                                                newSrc);
+      else
+#endif
+        newSrc = triton::gpu::ConvertLayoutOp::create(
+            rewriter, op.getLoc(), newArgType, newSrc);
+    }
+    auto retType =
+        RankedTensorType::get(retShape, argType.getElementType(), retEncoding);
+    addNamedAttrs(
+        rewriter.replaceOpWithNewOp<Op>(op, retType, newSrc, op.getAxisAttr()),
+        adaptor.getAttributes());
     return success();
   }
 
@@ -768,23 +783,24 @@ struct TritonTransPattern : public OpConversionPattern<TransOp> {
   }
 };
 
-struct TritonBroadcastPattern
-    : public OpConversionPattern<triton::BroadcastOp> {
-  using OpConversionPattern::OpConversionPattern;
+template <typename Op>
+struct BroadcastPattern : public OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+  using Adaptor = typename Op::Adaptor;
 
   // This creates a tensor with the new shape but the argument's layout
   LogicalResult
-  matchAndRewrite(BroadcastOp op, OpAdaptor adaptor,
+  matchAndRewrite(Op op, Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto srcType = cast<RankedTensorType>(adaptor.getSrc().getType());
     auto srcEncoding = srcType.getEncoding();
     if (!srcEncoding)
       return failure();
-    Type retType = op.getType().cloneWithEncoding(srcEncoding);
-    // Type retType = this->getTypeConverter()->convertType(op.getType());
-    addNamedAttrs(rewriter.replaceOpWithNewOp<triton::BroadcastOp>(
-                      op, retType, adaptor.getOperands()),
-                  adaptor.getAttributes());
+    auto retType =
+        cast<RankedTensorType>(op.getType()).cloneWithEncoding(srcEncoding);
+    addNamedAttrs(
+        rewriter.replaceOpWithNewOp<Op>(op, retType, adaptor.getOperands()),
+        adaptor.getAttributes());
     return success();
   }
 };
@@ -921,7 +937,7 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::SplatOp>,
       GenericOpPattern<triton::UnsplatOp>,
       GenericOpPattern<triton::AddPtrOp>,
-      TritonBroadcastPattern,
+      BroadcastPattern<triton::BroadcastOp>,
       TritonCatPattern,
       TritonJoinOpPattern,
       TritonSplitOpPattern,
@@ -943,7 +959,7 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
 #ifdef __FLAGTREE_COMMON_IR__
       GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
 #endif
-      TritonExpandDimsPattern,
+      ExpandDimsPattern<triton::ExpandDimsOp>,
       TritonTransPattern,
       TritonDotPattern,
       TritonMapElementwisePattern,
@@ -1355,8 +1371,9 @@ public:
           return type.cloneWithEncoding(warp::asBlockedEncoding(layout));
         });
     // TTGIR passes need GPU layout interfaces on the tensors. Keep the warp
-    // memory operations themselves until NVIDIA's LLVM dialect conversion.
-    target.addDynamicallyLegalOp<warp::LoadOp, warp::StoreOp>(
+    // memory and view operations until LLVM dialect conversion.
+    target.addDynamicallyLegalOp<warp::LoadOp, warp::StoreOp, warp::ExpandDimsOp,
+                                 warp::BroadcastOp>(
         [&](Operation *op) { return typeConverter.isLegal(op); });
     target.addDynamicallyLegalOp<warp::ConvertLayoutOp>(
         [&](Operation *operation) {
@@ -1381,7 +1398,8 @@ public:
 #ifdef __FLAGTREE_COMMON_IR__
     patterns.add<GenericOpPattern<warp::LoadOp>,
                  GenericOpPattern<warp::StoreOp>, WarpLayoutBridge,
-                 WarpConvertLayoutPattern>(
+                 WarpConvertLayoutPattern, ExpandDimsPattern<warp::ExpandDimsOp>,
+                 BroadcastPattern<warp::BroadcastOp>>(
         typeConverter, context);
 #endif
     // TODO: can we use

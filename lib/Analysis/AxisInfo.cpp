@@ -24,6 +24,9 @@
  */
 
 #include "triton/Analysis/AxisInfo.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
@@ -585,12 +588,13 @@ public:
   }
 };
 
-class LoadOpAxisInfoVisitor final : public AxisInfoVisitorImpl<triton::LoadOp> {
+template <typename OpTy>
+class LoadOpAxisInfoVisitor final : public AxisInfoVisitorImpl<OpTy> {
 public:
-  using AxisInfoVisitorImpl<triton::LoadOp>::AxisInfoVisitorImpl;
+  using AxisInfoVisitorImpl<OpTy>::AxisInfoVisitorImpl;
 
   AxisInfo
-  getAxisInfo(triton::LoadOp op,
+  getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
     // If pointers and mask both have constancy properties, those properties
     // will also extend to output.
@@ -615,13 +619,13 @@ public:
   }
 };
 
-class ExpandDimsOpAxisInfoVisitor final
-    : public AxisInfoVisitorImpl<triton::ExpandDimsOp> {
+template <typename OpTy>
+class ExpandDimsOpAxisInfoVisitor final : public AxisInfoVisitorImpl<OpTy> {
 public:
-  using AxisInfoVisitorImpl<triton::ExpandDimsOp>::AxisInfoVisitorImpl;
+  using AxisInfoVisitorImpl<OpTy>::AxisInfoVisitorImpl;
 
   AxisInfo
-  getAxisInfo(triton::ExpandDimsOp op,
+  getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
     AxisInfo opInfo = operands[0]->getValue();
     AxisInfo::DimVectorT contiguity = opInfo.getContiguity();
@@ -650,13 +654,13 @@ public:
   }
 };
 
-class BroadcastOpAxisInfoVisitor final
-    : public AxisInfoVisitorImpl<triton::BroadcastOp> {
+template <typename OpTy>
+class BroadcastOpAxisInfoVisitor final : public AxisInfoVisitorImpl<OpTy> {
 public:
-  using AxisInfoVisitorImpl<triton::BroadcastOp>::AxisInfoVisitorImpl;
+  using AxisInfoVisitorImpl<OpTy>::AxisInfoVisitorImpl;
 
   AxisInfo
-  getAxisInfo(triton::BroadcastOp op,
+  getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
     Type _retTy = *op->result_type_begin();
     Type _opTy = *op->operand_type_begin();
@@ -1076,9 +1080,14 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver,
                   DivOpAxisInfoVisitor<arith::DivUIOp>>();
   visitors.append<RemOpAxisInfoVisitor<arith::RemSIOp>,
                   RemOpAxisInfoVisitor<arith::RemUIOp>>();
-  visitors.append<BroadcastOpAxisInfoVisitor>();
+  visitors.append<BroadcastOpAxisInfoVisitor<triton::BroadcastOp>>();
   visitors.append<SplatOpAxisInfoVisitor>();
-  visitors.append<ExpandDimsOpAxisInfoVisitor>();
+  visitors.append<ExpandDimsOpAxisInfoVisitor<triton::ExpandDimsOp>>();
+#ifdef __FLAGTREE_COMMON_IR__
+  visitors.append<BroadcastOpAxisInfoVisitor<warp::BroadcastOp>,
+                  ExpandDimsOpAxisInfoVisitor<warp::ExpandDimsOp>,
+                  LoadOpAxisInfoVisitor<warp::LoadOp>>();
+#endif
   visitors.append<CmpOpAxisInfoVisitor<arith::CmpIOp>>();
   visitors.append<LogicalOpAxisInfoVisitor<arith::AndIOp>,
                   LogicalOpAxisInfoVisitor<arith::OrIOp>,
@@ -1090,7 +1099,7 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver,
                   MaxMinOpAxisInfoVisitor<arith::MaxUIOp>,
                   MaxMinOpAxisInfoVisitor<arith::MinSIOp>,
                   MaxMinOpAxisInfoVisitor<arith::MinUIOp>>();
-  visitors.append<LoadOpAxisInfoVisitor>();
+  visitors.append<LoadOpAxisInfoVisitor<triton::LoadOp>>();
   visitors.append<TransOpAxisInfoVisitor>();
 
   if (callback)

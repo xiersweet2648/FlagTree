@@ -23,6 +23,10 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
+#endif
 #include "mlir/Support/LLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -347,42 +351,43 @@ struct ReshapeOpConversion : public ConvertOpToLLVMPattern<ReshapeOp> {
     return success();
   }
 };
-struct ExpandDimsOpConversion : public ConvertOpToLLVMPattern<ExpandDimsOp> {
-  using OpAdaptor = typename ExpandDimsOp::Adaptor;
-  explicit ExpandDimsOpConversion(
-      LLVMTypeConverter &typeConverter,
-      PatternBenefit benefit = patternBenefitDefault)
-      : ConvertOpToLLVMPattern<ExpandDimsOp>(typeConverter, benefit) {}
-  LogicalResult
-  matchAndRewrite(ExpandDimsOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op->getLoc();
-    auto typeConverter = getTypeConverter();
-    auto srcVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
-    auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
-    auto resultTy = cast<RankedTensorType>(op.getType());
-    auto srcLayout = dyn_cast<SliceEncodingAttr>(srcTy.getEncoding());
-    if (!srcLayout) {
-      return emitOptionalError(
-          loc, "ExpandDimsOp only supports SliceEncodingAttr as its input");
-    }
-    auto resultLayout = resultTy.getEncoding();
-    auto srcOffsets = emitOffsetForLayout(srcLayout, srcTy);
-    auto resultOffsets = emitOffsetForLayout(resultLayout, resultTy);
-    std::map<SmallVector<unsigned>, Value> srcValues;
-    for (size_t i = 0; i < srcOffsets.size(); i++) {
-      srcValues[srcOffsets[i]] = srcVals[i];
-    }
-    SmallVector<Value> resultVals;
-    for (size_t i = 0; i < resultOffsets.size(); i++) {
-      auto offset = resultOffsets[i];
-      offset.erase(offset.begin() + srcLayout.getDim());
-      resultVals.push_back(srcValues.at(offset));
-    }
-    Value ret =
-        packLLElements(loc, typeConverter, resultVals, rewriter, resultTy);
-    rewriter.replaceOp(op, ret);
-    return success();
+static LogicalResult lowerExpandDims(
+    Operation *op, Value src, RankedTensorType srcTy, RankedTensorType resultTy,
+    const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter) {
+  Location loc = op->getLoc();
+  auto srcVals = unpackLLElements(loc, src, rewriter);
+  auto srcLayout = dyn_cast<SliceEncodingAttr>(srcTy.getEncoding());
+  if (!srcLayout) {
+    return emitOptionalError(
+        loc, "ExpandDimsOp only supports SliceEncodingAttr as its input");
+  }
+  auto resultLayout = resultTy.getEncoding();
+  auto srcOffsets = emitOffsetForLayout(srcLayout, srcTy);
+  auto resultOffsets = emitOffsetForLayout(resultLayout, resultTy);
+  std::map<SmallVector<unsigned>, Value> srcValues;
+  for (size_t i = 0; i < srcOffsets.size(); i++) {
+    srcValues[srcOffsets[i]] = srcVals[i];
+  }
+  SmallVector<Value> resultVals;
+  for (size_t i = 0; i < resultOffsets.size(); i++) {
+    auto offset = resultOffsets[i];
+    offset.erase(offset.begin() + srcLayout.getDim());
+    resultVals.push_back(srcValues.at(offset));
+  }
+  Value ret =
+      packLLElements(loc, typeConverter, resultVals, rewriter, resultTy);
+  rewriter.replaceOp(op, ret);
+  return success();
+}
+
+struct ExpandDimsOpConversion : public ConvertOpToLLVMPattern<triton::ExpandDimsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(
+      triton::ExpandDimsOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    return lowerExpandDims(op, adaptor.getSrc(),
+        cast<RankedTensorType>(op.getSrc().getType()),
+        cast<RankedTensorType>(op.getType()), getTypeConverter(), rewriter);
   }
 };
 struct MemDescTransOpConversion
@@ -451,56 +456,58 @@ struct TransOpConversion : public ConvertOpToLLVMPattern<TransOp> {
   }
 };
 
-struct BroadcastOpConversion
-    : public ConvertOpToLLVMPattern<triton::BroadcastOp> {
-  using ConvertOpToLLVMPattern<triton::BroadcastOp>::ConvertOpToLLVMPattern;
-  LogicalResult
-  matchAndRewrite(triton::BroadcastOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    // Following the order of indices in the legacy code, a broadcast of:
-    //   [s(0), s(1) ... s(k-1),    1, s(k+1), s(k+2) ... s(n-1)]
-    // =>
-    //   [s(0), s(1) ... s(k-1), s(k), s(k+1), s(k+2) ... s(n-1)]
-    //
-    // logically maps to a broadcast within a thread's scope:
-    //   [cta(0)..cta(k-1),     1,cta(k+1)..cta(n-1),spt(0)..spt(k-1),
-    //   1,spt(k+1)..spt(n-1)]
-    // =>
-    //   [cta(0)..cta(k-1),cta(k),cta(k+1)..cta(n-1),spt(0)..spt(k-1),spt(k),spt(k+1)..spt(n-1)]
-    //
-    // regardless of the order of the layout
-    //
-    Location loc = op->getLoc();
-    Value src = adaptor.getSrc();
-    Value result = op.getResult();
-    auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
-    auto resultTy = cast<RankedTensorType>(result.getType());
-    auto srcLayout = srcTy.getEncoding();
-    auto resultLayout = resultTy.getEncoding();
-    auto srcShape = srcTy.getShape();
-    auto resultShape = resultTy.getShape();
-    unsigned rank = srcTy.getRank();
-    auto typeConverter = getTypeConverter();
-    assert(rank == resultTy.getRank());
-    auto srcOffsets = emitOffsetForLayout(srcLayout, srcTy);
-    auto resultOffsets = emitOffsetForLayout(resultLayout, resultTy);
-    SmallVector<Value> srcVals = unpackLLElements(loc, src, rewriter);
-    std::map<SmallVector<unsigned>, Value> srcValues;
-    for (size_t i = 0; i < srcOffsets.size(); i++) {
-      srcValues[srcOffsets[i]] = srcVals[i];
-    }
-    SmallVector<Value> resultVals;
-    for (size_t i = 0; i < resultOffsets.size(); i++) {
-      auto offset = resultOffsets[i];
-      for (size_t j = 0; j < srcShape.size(); j++)
-        if (srcShape[j] == 1)
-          offset[j] = 0;
-      resultVals.push_back(srcValues.at(offset));
-    }
-    Value resultStruct =
-        packLLElements(loc, typeConverter, resultVals, rewriter, resultTy);
-    rewriter.replaceOp(op, {resultStruct});
-    return success();
+static LogicalResult lowerBroadcast(
+    Operation *op, Value src, RankedTensorType srcTy, RankedTensorType resultTy,
+    const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter) {
+  // Following the order of indices in the legacy code, a broadcast of:
+  //   [s(0), s(1) ... s(k-1),    1, s(k+1), s(k+2) ... s(n-1)]
+  // =>
+  //   [s(0), s(1) ... s(k-1), s(k), s(k+1), s(k+2) ... s(n-1)]
+  //
+  // logically maps to a broadcast within a thread's scope:
+  //   [cta(0)..cta(k-1),     1,cta(k+1)..cta(n-1),spt(0)..spt(k-1),
+  //   1,spt(k+1)..spt(n-1)]
+  // =>
+  //   [cta(0)..cta(k-1),cta(k),cta(k+1)..cta(n-1),spt(0)..spt(k-1),spt(k),spt(k+1)..spt(n-1)]
+  //
+  // regardless of the order of the layout
+  //
+  Location loc = op->getLoc();
+  auto srcLayout = srcTy.getEncoding();
+  auto resultLayout = resultTy.getEncoding();
+  auto srcShape = srcTy.getShape();
+  auto resultShape = resultTy.getShape();
+  unsigned rank = srcTy.getRank();
+  assert(rank == resultTy.getRank());
+  auto srcOffsets = emitOffsetForLayout(srcLayout, srcTy);
+  auto resultOffsets = emitOffsetForLayout(resultLayout, resultTy);
+  SmallVector<Value> srcVals = unpackLLElements(loc, src, rewriter);
+  std::map<SmallVector<unsigned>, Value> srcValues;
+  for (size_t i = 0; i < srcOffsets.size(); i++) {
+    srcValues[srcOffsets[i]] = srcVals[i];
+  }
+  SmallVector<Value> resultVals;
+  for (size_t i = 0; i < resultOffsets.size(); i++) {
+    auto offset = resultOffsets[i];
+    for (size_t j = 0; j < srcShape.size(); j++)
+      if (srcShape[j] == 1)
+        offset[j] = 0;
+    resultVals.push_back(srcValues.at(offset));
+  }
+  Value resultStruct =
+      packLLElements(loc, typeConverter, resultVals, rewriter, resultTy);
+  rewriter.replaceOp(op, {resultStruct});
+  return success();
+}
+
+struct BroadcastOpConversion : public ConvertOpToLLVMPattern<triton::BroadcastOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(
+      triton::BroadcastOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    return lowerBroadcast(op, adaptor.getSrc(),
+        cast<RankedTensorType>(op.getSrc().getType()),
+        cast<RankedTensorType>(op.getType()), getTypeConverter(), rewriter);
   }
 };
 
@@ -695,6 +702,37 @@ void mlir::triton::populateViewOpToLLVMPatterns(
       typeConverter, benefit);
   patterns.add<TransOpConversion>(typeConverter, benefit);
   patterns.add<BroadcastOpConversion>(typeConverter, benefit);
+#ifdef __FLAGTREE_COMMON_IR__
+  warp::populateWarpIRToLLVMViewPatterns(
+      typeConverter, patterns, benefit,
+      [&typeConverter](warp::ExpandDimsOp op, warp::ExpandDimsOp::Adaptor adaptor,
+                       ConversionPatternRewriter &rewriter) {
+        auto src = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getSrc().getType()));
+        auto dst = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+        auto slice = SliceEncodingAttr::get(
+            op.getContext(), op.getAxis(),
+            cast<DistributedEncodingTrait>(dst.getEncoding()));
+        auto sliced = src.cloneWithEncoding(slice);
+        if (toLinearLayout(src) != toLinearLayout(sliced))
+          return rewriter.notifyMatchFailure(
+              op, "expand_dims requires the source slice of its result layout");
+        return lowerExpandDims(op, adaptor.getSrc(), sliced, dst, &typeConverter,
+                               rewriter);
+      },
+      [&typeConverter](warp::BroadcastOp op, warp::BroadcastOp::Adaptor adaptor,
+                       ConversionPatternRewriter &rewriter) {
+        auto src = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getSrc().getType()));
+        auto dst = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+        auto aligned = src.cloneWithEncoding(dst.getEncoding());
+        if (toLinearLayout(src) != toLinearLayout(aligned))
+          return rewriter.notifyMatchFailure(
+              op, "broadcast requires compatible source and result layouts");
+        return lowerBroadcast(op, adaptor.getSrc(), aligned, dst, &typeConverter,
+                              rewriter);
+      });
+#endif
   patterns.add<MemDescSubsliceOpConversion, MemDescIndexOpConversion>(
       typeConverter, benefit);
   patterns.add<MemDescReinterpretOpConversion>(typeConverter, benefit);
