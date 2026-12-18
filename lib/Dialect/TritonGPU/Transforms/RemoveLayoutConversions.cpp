@@ -107,6 +107,10 @@ static bool isaLayoutOp(Operation *op) {
     if (isa<warp::StoreOp>(op))
       return true;
   }
+  if constexpr ((std::is_same_v<Ops, ConvertLayoutOp> || ...)) {
+    if (isa<warp::ConvertLayoutOp>(op))
+      return true;
+  }
 #endif
   return isa<Ops...>(op);
 }
@@ -390,7 +394,7 @@ public:
 
   void cleanup();
   bool backwardRematerialization();
-  void backwardRematerialization(ConvertLayoutOp convertOp);
+  void backwardRematerialization(Operation *convertOp);
 #ifdef __FLAGTREE_RLC_ENHANCE__
   // Phase 3: eliminate writeback convert_layout ops by rematerializing the
   // writeback's address/mask chains in the written value's layout. A writeback
@@ -409,9 +413,9 @@ public:
   void hoistConvertIntoConditionals();
   void hoistConvertIntoConditionals(ConvertLayoutOp convertOp);
   void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
-                    ConvertLayoutOp convertOp, IRMapping &mapping);
+                    Operation *convertOp, IRMapping &mapping);
   void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
-                    ConvertLayoutOp convertOp);
+                    Operation *convertOp);
 
   LogicalResult
   getConvertBackwardSlice(OpOperand &root, Attribute rootEncoding,
@@ -747,7 +751,7 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
 static unsigned getContigAlongMemoryOrder(RankedTensorType type);
 static bool isOrderIndifferentAccess(ModuleAxisInfoAnalysis *axisInfo,
                                      Value ptr);
-static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp);
+static bool convertResultReachesAnotherConvert(Operation *convertOp);
 
 // Seed backward propagation onto `value`; only non-frozen local producers with
 // a blocked encoding qualify. A fresh entry is primed with the current encoding
@@ -3387,7 +3391,7 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
 // stop and committing into it keeps the convert count unchanged; reject such
 // roots so the downstream convert absorbs the chain. An op combining the value
 // with other tensors genuinely consumes the encoding and ends the walk.
-static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp) {
+static bool convertResultReachesAnotherConvert(Operation *convertOp) {
   constexpr int kMaxForwardDepth = 4;
   auto isLayoutTransparentUser = [](Operation *op) {
     if (isaLayoutOp<ExpandDimsOp, BroadcastOp, ReshapeOp, TransOp>(op))
@@ -3400,13 +3404,13 @@ static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp) {
     return tensorOperands == 1;
   };
 
-  SmallVector<std::pair<Value, int>> queue{{convertOp.getResult(), 0}};
+  SmallVector<std::pair<Value, int>> queue{{convertOp->getResult(0), 0}};
   while (!queue.empty()) {
     auto [value, depth] = queue.pop_back_val();
     if (depth >= kMaxForwardDepth)
       continue;
     for (Operation *user : value.getUsers()) {
-      if (isa<ConvertLayoutOp>(user))
+      if (isaLayoutOp<ConvertLayoutOp>(user))
         return true;
       if (!isLayoutTransparentUser(user))
         continue;
@@ -3446,7 +3450,7 @@ void LayoutRematerialization::updateRematMapping(
 
 void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
                                            DenseMap<Value, Attribute> &layout,
-                                           ConvertLayoutOp convertOp,
+                                           Operation *convertOp,
                                            IRMapping &mapping) {
   SetVector<Operation *> opsToRewrite;
   // Keep track of yield operands that need to be duplicated.
@@ -3598,7 +3602,8 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
     }
   }
   // Check mapping and see if there are existing convertOps on the old Argument
-  convertOp.replaceAllUsesWith(mapping.lookup(convertOp.getSrc()));
+  convertOp->getResult(0).replaceAllUsesWith(
+      mapping.lookup(convertOp->getOperand(0)));
   opToDelete.insert(convertOp);
 
   updateRematMapping(replacements);
@@ -3612,7 +3617,7 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
 
 void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
                                            DenseMap<Value, Attribute> &layout,
-                                           ConvertLayoutOp convertOp) {
+                                           Operation *convertOp) {
   IRMapping mapping;
   rewriteSlice(slice, layout, convertOp, mapping);
 }
@@ -3707,17 +3712,19 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
 
 bool LayoutRematerialization::backwardRematerialization() {
   bool changed = false;
-  // Go through each ConvertLayoutOp.
-  SmallVector<ConvertLayoutOp> convertOps;
-  funcOp.walk(
-      [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
-  for (ConvertLayoutOp convertOp : convertOps) {
+  SmallVector<Operation *> convertOps;
+  funcOp.walk([&](Operation *op) {
+    if (isaLayoutOp<ConvertLayoutOp>(op))
+      convertOps.push_back(op);
+  });
+  for (Operation *convertOp : convertOps) {
     backwardRematerialization(convertOp);
     if (!opToDelete.contains(convertOp)) {
       // If the conversion didn't get removed, consider it for reuse in future
       // backward slices.
-      addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
-                    convertOp.getResult());
+      auto type = cast<RankedTensorType>(convertOp->getResult(0).getType());
+      addRematValue(convertOp->getOperand(0), type.getEncoding(),
+                    convertOp->getResult(0));
     } else {
       changed = true;
     }
@@ -3792,12 +3799,12 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 }
 
 void LayoutRematerialization::backwardRematerialization(
-    ConvertLayoutOp convertOp) {
+    Operation *convertOp) {
   // DotOperand is hoisted by hoistDotOperand
-  RankedTensorType targetType = convertOp.getType();
+  auto targetType = cast<RankedTensorType>(convertOp->getResult(0).getType());
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
     return;
-  Value oldV = convertOp.getSrc();
+  Value oldV = convertOp->getOperand(0);
   LDBG("check backward remat with source " << oldV << " encoding "
                                            << targetType.getEncoding());
   // Check to see if there are existing remat'ed values for the pair of oldValue
@@ -3805,7 +3812,7 @@ void LayoutRematerialization::backwardRematerialization(
   Value newV = getRematValue(oldV, targetType.getEncoding());
   if (newV && domInfo.properlyDominates(newV, convertOp)) {
     // Replace it with the remat'ed value.
-    convertOp.replaceAllUsesWith(newV);
+    convertOp->getResult(0).replaceAllUsesWith(newV);
     opToDelete.insert(convertOp);
     LDBG("found remat'ed value" << newV);
     return;
@@ -3826,10 +3833,10 @@ void LayoutRematerialization::backwardRematerialization(
   DenseMap<Value, Attribute> layout;
   LogicalResult result = getRematerializableSlice(
 #ifdef __FLAGTREE_RLC_ENHANCE__
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      convertOp->getOpOperand(0), targetType.getEncoding(), slice, layout,
       /*stopPropagation=*/nullptr, allowDuplicableLoads);
 #else  // __FLAGTREE_RLC_ENHANCE__
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout);
+      convertOp->getOpOperand(0), targetType.getEncoding(), slice, layout);
 #endif // __FLAGTREE_RLC_ENHANCE__
   if (result.failed()) {
     LDBG("  getRematerializableSlice failed");
@@ -3889,7 +3896,7 @@ void LayoutRematerialization::backwardRematerialization(
   // loads/stores, so we set a minimum element count of 32 (the warp
   // size and number of shared memory banks) and minimum bitwidth of
   // 32 (the width per bank of the shared memory load/store unit).
-  int64_t convertLayoutBytes = getByteCount(convertOp.getSrc(), 32, 32);
+  int64_t convertLayoutBytes = getByteCount(convertOp->getOperand(0), 32, 32);
 
   // We measure costs in standardised milli-SM-cycles. The smem load
   // and store each cost 8 * convertLayoutBytes, and then we double
@@ -3907,7 +3914,7 @@ void LayoutRematerialization::backwardRematerialization(
     } else if (isa<arith::ConstantOp>(op)) {
       // special-case: arith.constant has zero cost
       continue;
-    } else if (isa<LoadOp>(op) || isa<LocalLoadOp>(op)) {
+    } else if (isaLayoutOp<LoadOp, LocalLoadOp>(op)) {
       // optimistically assume L1-cached:
       for (Value result : op->getResults()) {
         rematerialisationCost += 8 * getByteCount(result);
@@ -3949,7 +3956,7 @@ void LayoutRematerialization::backwardRematerialization(
   }
 
   LLVM_DEBUG({
-    DBGS() << "  remat convert op " << convertOp << '\n';
+    DBGS() << "  remat convert op " << *convertOp << '\n';
     for (Value v : slice)
       DBGS() << "    " << v << '\n';
   });
