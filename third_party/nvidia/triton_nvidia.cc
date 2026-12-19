@@ -5,6 +5,7 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "CommonIRToTTGIR/Passes.h"
 #include "mlir-ext/Conversion/CommonIRToWarpIR/Passes.h"
+#include "mlir-ext/Dialect/WarpIR/Transforms/Coalesce.h"
 #endif
 #include "cublas_instance.h"
 #include "mlir/Pass/PassManager.h"
@@ -105,6 +106,7 @@ void init_triton_nvidia_passes_commonir(py::module &&m) {
 }
 
 void init_triton_nvidia_passes_warpir(py::module &&m) {
+  ADD_PASS_WRAPPER_0("add_coalesce", mlir::triton::warp::createWarpCoalescePass);
   m.def("add_to_warpir",
         [](mlir::PassManager &pm, const std::string &target, int numWarps,
            int threadsPerWarp, int numCTAs) {

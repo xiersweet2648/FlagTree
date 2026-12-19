@@ -1086,6 +1086,7 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver,
 #ifdef __FLAGTREE_COMMON_IR__
   visitors.append<BroadcastOpAxisInfoVisitor<warp::BroadcastOp>,
                   ExpandDimsOpAxisInfoVisitor<warp::ExpandDimsOp>,
+                  CastOpAxisInfoVisitor<warp::ConvertLayoutOp>,
                   LoadOpAxisInfoVisitor<warp::LoadOp>>();
 #endif
   visitors.append<CmpOpAxisInfoVisitor<arith::CmpIOp>>();
