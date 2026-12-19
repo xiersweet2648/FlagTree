@@ -151,7 +151,8 @@ struct ConvertTritonGPUToLLVM
     option.overrideIndexBitwidth(32);
     TritonGPUToLLVMTypeConverter typeConverter(context, option, targetInfo);
 #ifdef __FLAGTREE_COMMON_IR__
-    triton::warp::addWarpTensorToLLVMTypeConversion(typeConverter);
+    triton::warp::addWarpTensorToLLVMTypeConversion(
+        typeConverter, triton::gpu::maybeLookupNumWarps(mod).value_or(1));
 #endif
 
     // Lower functions

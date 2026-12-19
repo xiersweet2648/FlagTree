@@ -187,13 +187,11 @@ Value createCachePolicy(triton::EvictionPolicy opEvict,
 }
 
 // NVIDIA's lane and register calculations use TritonGPU's layout interfaces.
-static Type getLoadStoreLayoutType(Type type) {
+static Type getLoadStoreLayoutType(Type type, Operation *op) {
 #ifdef __FLAGTREE_COMMON_IR__
-  if (auto tensor = dyn_cast<RankedTensorType>(type)) {
-    if (auto layout =
-            dyn_cast_or_null<warp::DistributionAttr>(tensor.getEncoding()))
-      return tensor.cloneWithEncoding(warp::asBlockedEncoding(layout));
-  }
+  if (auto tensor = dyn_cast<RankedTensorType>(type);
+      tensor && isa_and_nonnull<warp::DistributionAttr>(tensor.getEncoding()))
+    return warp::asBlockedTensorType(tensor, triton::gpu::lookupNumWarps(op));
 #endif
   return type;
 }
@@ -311,7 +309,7 @@ struct LoadOpLowering : public LoadStoreConversionBase {
     // Determine the vectorization size
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(op.getType()));
-    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    Type layoutType = getLoadStoreLayoutType(ptr.getType(), op);
     // AxisInfo's vectorization queries require GPU encodings on the SSA
     // values. Use scalar accesses when lowering a WarpIR encoding directly.
     bool canVectorize = layoutType == ptr.getType();
@@ -611,7 +609,7 @@ struct StoreOpLowering : public LoadStoreConversionBase {
 #else
     constexpr bool isVolatile = false;
 #endif
-    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    Type layoutType = getLoadStoreLayoutType(ptr.getType(), op);
     bool canVectorize = layoutType == ptr.getType();
     unsigned vec = canVectorize && !isVolatile ? getVectorSize(ptr) : 1;
     unsigned elemsPerThread = getTotalElemsPerThread(layoutType);

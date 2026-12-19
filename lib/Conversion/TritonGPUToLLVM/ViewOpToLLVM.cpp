@@ -707,9 +707,11 @@ void mlir::triton::populateViewOpToLLVMPatterns(
       typeConverter, patterns, benefit,
       [&typeConverter](warp::ExpandDimsOp op, warp::ExpandDimsOp::Adaptor adaptor,
                        ConversionPatternRewriter &rewriter) {
+        unsigned numWarps = lookupNumWarps(op);
         auto src = warp::asBlockedTensorType(
-            cast<RankedTensorType>(op.getSrc().getType()));
-        auto dst = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+            cast<RankedTensorType>(op.getSrc().getType()), numWarps);
+        auto dst = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getType()), numWarps);
         auto slice = SliceEncodingAttr::get(
             op.getContext(), op.getAxis(),
             cast<DistributedEncodingTrait>(dst.getEncoding()));
@@ -722,9 +724,11 @@ void mlir::triton::populateViewOpToLLVMPatterns(
       },
       [&typeConverter](warp::BroadcastOp op, warp::BroadcastOp::Adaptor adaptor,
                        ConversionPatternRewriter &rewriter) {
+        unsigned numWarps = lookupNumWarps(op);
         auto src = warp::asBlockedTensorType(
-            cast<RankedTensorType>(op.getSrc().getType()));
-        auto dst = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+            cast<RankedTensorType>(op.getSrc().getType()), numWarps);
+        auto dst = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getType()), numWarps);
         auto aligned = src.cloneWithEncoding(dst.getEncoding());
         if (toLinearLayout(src) != toLinearLayout(aligned))
           return rewriter.notifyMatchFailure(

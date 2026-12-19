@@ -83,6 +83,7 @@ def _check_both_paths(monkeypatch, tmp_path, kernel, src, expected, *args,
         assert op in warp_ir
         assert op in compiled.asm["ttgir"]
     assert "#warp.distributed" in warp_ir
+    assert "builtin.unrealized_conversion_cast" not in warp_ir
     assert re.search(r"tensor<[\dx]+f32, #warp_dist\w*>", warp_ir)
     if volatile_store:
         assert "isVolatile = true" in warp_ir
@@ -189,10 +190,18 @@ def test_warpir_store_strided(monkeypatch, tmp_path):
                       warp_op="store", initial=-7.0, num_warps=1)
 
 
-def test_multi_warp_uses_native_path():
-    # Enable the WarpIR stage here once it has warp_id-based address offsets.
-    src = torch.arange(128, device="cuda", dtype=torch.float32)
+def test_multi_warp_uses_warpir(monkeypatch, tmp_path):
+    src = torch.arange(512, device="cuda", dtype=torch.float32)
+    _check_both_paths(monkeypatch, tmp_path, _copy, src, src, 512,
+                      BLOCK=512, LOAD_VARIANT="unmasked", num_warps=4)
+
+
+def test_multi_cta_uses_native_path():
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("multiple NVIDIA CTAs require SM90 or later")
+    src = torch.arange(1024, device="cuda", dtype=torch.float32)
     out = torch.empty_like(src)
-    compiled = _copy[(1,)](src, out, 128, BLOCK=128, LOAD_VARIANT="unmasked", num_warps=4)
+    compiled = _copy[(1,)](src, out, 1024, BLOCK=1024, LOAD_VARIANT="unmasked",
+                          num_warps=4, num_ctas=2)
     assert "warpir" not in compiled.asm
     torch.testing.assert_close(out, src, rtol=0, atol=0)
