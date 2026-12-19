@@ -90,7 +90,7 @@ void scheduleDistanceOneDependencies(scf::ForOp forOp,
           Value v = yieldOp->getOperand(arg.getArgNumber() - 1);
           Operation *defOp = v.getDefiningOp();
           if (defOp && schedule.count(defOp) == 0) {
-            if (isa<tt::LoadOp>(defOp)) {
+            if (getPipelineLoad(defOp)) {
               // Exception: Schedule loads with a distance of 1 together
               // with the current op.
               schedule.insertIfAbsent(defOp, stage, cluster);
@@ -287,9 +287,9 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
     // have a partial view of the original loop stages. Re-schedule the loop
     // root at the stages of the latency ops to prune unnecessary stages.
     auto isLatencyOp = [&](Operation &op) {
-      return opLatency.count(&op) ||
-             isa<LoadOp, DescriptorLoadOp, DescriptorGatherOp, LocalStoreOp,
-                 LocalLoadOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp,
+      return opLatency.count(&op) || getPipelineLoad(&op) ||
+             isa<DescriptorLoadOp, DescriptorGatherOp, LocalStoreOp, LocalLoadOp,
+                 ttng::TMEMLoadOp, ttng::TMEMStoreOp,
                  AsyncCopyGlobalToLocalOp, ttng::AsyncTMACopyGlobalToLocalOp,
                  ttng::AsyncTMAGatherOp, ttng::MMAv5OpInterface,
                  ttng::WaitBarrierOp, ttng::ArriveBarrierOp>(op);

@@ -76,11 +76,11 @@ int getSelfLatencyFromAttr(Operation *op) {
 // Check if the load can be pipelined entirely in shared memory,
 // or if we need to load to registers.
 bool mustLoadToRegisters(Operation *op) {
-  if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+  if (auto load = getPipelineLoad(op)) {
     // AsyncCopyGlobalToLocalOp does not support the non-zero "other" value.
     // With consumer consuming directly the shared memory, there would be no way
     // to replace masked values with the "other" value.
-    if (loadOp.getOther() && !isZeroConst(loadOp.getOther()))
+    if (load->other && !isZeroConst(load->other))
       return true;
   }
 
@@ -115,7 +115,7 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
   // uses will become direct uses of the async load.
   // TODO: This is overly conservative, we may need to restrict to cases where
   // local_alloc is used by a dot product and has correct encoding.
-  if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op)) {
+  if (getPipelineLoad(op) || isTMALoad(op)) {
     DenseSet<Operation *> allocUsers;
     for (Operation *topLevelUser : topLevelUsers) {
       if (auto localAlloc = dyn_cast<ttg::LocalAllocOp>(topLevelUser)) {
@@ -187,28 +187,25 @@ static Value createAlloc(scf::ForOp &forOp, Operation *loadOp,
       loadOp->getLoc(), sharedEnc, distance);
 }
 
-void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
-                     Value insertIdx, Value extractIdx, int contiguity,
+void createAsyncCopy(scf::ForOp forOp, Operation *loadOp,
+                     const PipelineLoad &load, Value alloc, Value insertIdx,
+                     Value extractIdx, int contiguity,
                      CoarseSchedule &schedule) {
-  OpBuilderForStage builder(loadOp.getLoc(), forOp, schedule);
+  OpBuilderForStage builder(loadOp->getLoc(), forOp, schedule);
   Value zero = arith::ConstantIntOp::create(builder, forOp.getLoc(), 0, 32);
 
   Operation *firstUse = getFirstUseOfPipelinedOp({loadOp}, forOp, schedule);
   assert(firstUse && "LoadOp has no users");
-  // Replace the load with async copy, wait and loal_load.
+  // Replace the load with an async copy, wait, and local load.
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPoint(loadOp);
   builder.setStageCluster(schedule[loadOp]);
-  Value src = loadOp.getPtr();
-  Value mask = loadOp.getMask();
-  Value other = loadOp.getOther();
-  ttg::MemDescType allocTy = cast<ttg::MemDescType>(alloc.getType());
-
+  Value other = load.other;
   // Create async copy
   Value view = createSingleBufferView(builder, alloc, insertIdx);
   Operation *copy = ttg::AsyncCopyGlobalToLocalOp::create(
-      builder, src, view, mask, other, loadOp.getCache(), loadOp.getEvict(),
-      loadOp.getIsVolatile(), contiguity);
+      builder, load.ptr, view, load.mask, other, load.cache, load.evict,
+      load.isVolatile, contiguity);
   Operation *commit =
       ttg::AsyncCommitGroupOp::create(builder, copy->getResult(0));
 
@@ -217,20 +214,21 @@ void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
   auto wait = ttg::AsyncWaitOp::create(builder, commit->getResult(0), 0);
   auto viewLoad = createSingleBufferView(builder, alloc, extractIdx);
 
-  if (!loadOp.getOther() || isZeroConst(loadOp.getOther())) {
+  if (!other || isZeroConst(other)) {
     // If masking isn't required, load directly from shared
     replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad,
                              wait.getResult());
   } else if (loadOp->use_begin() != loadOp->use_end()) {
     // Otherwise, create a select for non-zero other values as they are not
     // handled by AsyncCopyGlobalToLocalOp for now.
-    auto sharedLoad = ttg::LocalLoadOp::create(builder, loadOp.getType(),
-                                               viewLoad, wait.getResult());
+    Type resultType = loadOp->getResult(0).getType();
+    auto sharedLoad =
+        ttg::LocalLoadOp::create(builder, resultType, viewLoad, wait.getResult());
     auto select = arith::SelectOp::create(
-        builder, loadOp.getType(),
+        builder, resultType,
         // Use the mask operand from the original load, not the one with a
         // potentially transformed layout.
-        loadOp.getMask(), sharedLoad.getResult(), other);
+        load.mask, sharedLoad.getResult(), other);
     loadOp->replaceAllUsesWith(select->getResults());
   }
   schedule.erase(loadOp);
@@ -483,7 +481,8 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
   // Only visit the top level ops, we do not support pipelining conditional
   // loads for now
   for (auto &op : forOp.getBody()->without_terminator()) {
-    if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op)) {
+    auto load = getPipelineLoad(&op);
+    if (load || isTMALoad(&op)) {
       int stageDiff = getDefUseStageDiff(&op, forOp, schedule);
       if (stageDiff == 0) {
         // Don't care about non-pipelined loads. Scalar loads will be converted
@@ -506,17 +505,14 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         // Do not create async loads for small loads (cp.async requires at least
         // 4 bytes)
         canUseAsyncCp =
-            isa<tt::LoadOp>(op) &&
-            canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op), axisInfoAnalysis);
+            load && canBeConvertedToAsyncLoad(&op, *load, axisInfoAnalysis);
         int copyVecBytes = getCopyVecBytes(
             cast<RankedTensorType>(op.getResultTypes()[0]), sharedEncoding);
 
         canUseAsyncCp &= copyVecBytes >= 4;
         if (canUseAsyncCp) {
-          auto loadOp = cast<tt::LoadOp>(op);
-          auto ptr = loadOp.getPtr();
-          unsigned vec = axisInfoAnalysis.getContiguity(ptr);
-          if (auto mask = loadOp.getMask())
+          unsigned vec = axisInfoAnalysis.getContiguity(load->ptr);
+          if (auto mask = load->mask)
             vec = std::min<unsigned>(vec,
                                      axisInfoAnalysis.getMaskAlignment(mask));
           contiguity = vec;
@@ -650,8 +646,8 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
   bool hasAsyncLoads = false;
   for (auto [op, asyncLoad] : asyncLoads) {
     auto [insertIdx, extractIdx, phase, _] = loadGroups[asyncLoad.stageDiff];
-    if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
-      createAsyncCopy(forOp, loadOp, asyncLoad.alloc, insertIdx, extractIdx,
+    if (auto load = getPipelineLoad(op)) {
+      createAsyncCopy(forOp, op, *load, asyncLoad.alloc, insertIdx, extractIdx,
                       asyncLoad.contiguity, schedule);
       hasAsyncLoads = true;
     } else if (auto loadOp = dyn_cast<tt::DescriptorLoadOp>(op)) {

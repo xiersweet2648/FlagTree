@@ -310,10 +310,12 @@ static bool canKeepWarpLayout(Operation *op, Type source, Type result) {
   auto src = dyn_cast<RankedTensorType>(source);
   auto dst = dyn_cast<RankedTensorType>(result);
   auto module = op->getParentOfType<ModuleOp>();
-  return src && dst && lookupNumWarps(op) == 1 &&
+  return src && dst && lookupNumWarps(op) >= 1 &&
          TritonGPUDialect::getNumCTAs(module) == 1 &&
-         warp::isSingleWarpLayout(src) && warp::isSingleWarpLayout(dst) &&
-         !cvtNeedsSharedMemory(src, dst);
+         warp::isSingleCTALayout(src) && warp::isSingleCTALayout(dst) &&
+         !cvtNeedsSharedMemory(src, dst) &&
+         !minimalCvtLayout(src, dst).hasInDim(
+             StringAttr::get(op->getContext(), "warp"));
 }
 
 class WarpLayoutBridge : public OpConversionPattern<UnrealizedConversionCastOp> {
@@ -1363,12 +1365,14 @@ public:
     TritonGPUConversionTarget target(*context, typeConverter);
 #ifdef __FLAGTREE_COMMON_IR__
     typeConverter.addConversion(
-        [](RankedTensorType type) -> std::optional<Type> {
+        [warpCount = numWarps.getValue()](RankedTensorType type)
+            -> std::optional<Type> {
           auto layout =
               dyn_cast_or_null<warp::DistributionAttr>(type.getEncoding());
           if (!layout)
             return std::nullopt;
-          return type.cloneWithEncoding(warp::asBlockedEncoding(layout));
+          return type.cloneWithEncoding(
+              warp::asBlockedEncoding(layout, type.getShape(), warpCount));
         });
     // TTGIR passes need GPU layout interfaces on the tensors. Keep the warp
     // memory and view operations until LLVM dialect conversion.

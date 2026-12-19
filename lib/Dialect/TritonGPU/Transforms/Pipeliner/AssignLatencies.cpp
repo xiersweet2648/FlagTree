@@ -118,10 +118,10 @@ private:
   DenseMap<Operation *, int> &opLatency;
 
 public:
-  static bool canHaveSharedEncoding(tt::LoadOp op) {
+  static bool canHaveSharedEncoding(Operation *op) {
     // If used by an user with DotOp encoding, all the uses must be compatible.
     bool incompatible = false;
-    getSharedEncIfAllUsersAreDotEnc(op.getResult(), incompatible);
+    getSharedEncIfAllUsersAreDotEnc(op->getResult(0), incompatible);
     return !incompatible;
   }
 
@@ -129,9 +129,9 @@ public:
   isPipeliningBeneficial(Operation *op, Operation *finalUser,
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
-    if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+    if (auto load = getPipelineLoad(op)) {
 #ifdef __TLE__
-      auto ptrTy = loadOp.getPtr().getType();
+      auto ptrTy = load->ptr.getType();
       if (auto tensorTy = dyn_cast<RankedTensorType>(ptrTy))
         ptrTy = tensorTy.getElementType();
       if (auto ttPtrTy = dyn_cast<tt::PointerType>(ptrTy);
@@ -140,8 +140,9 @@ public:
         return false;
       }
 #endif
-      if (filterSmall && !canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {
-        LDBG("Load " << *loadOp << " is too small for pipelining");
+      if (filterSmall &&
+          !canBeConvertedToAsyncLoad(op, *load, axisInfoAnalysis)) {
+        LDBG("Load " << *op << " is too small for pipelining");
         return false;
       }
     }
@@ -151,7 +152,7 @@ public:
     bool hasLocalAllocUser = llvm::any_of(op->getUsers(), [&](Operation *user) {
       return isa<ttg::LocalAllocOp>(user);
     });
-    if (!hasLocalAllocUser && !canHaveSharedEncoding(cast<tt::LoadOp>(op))) {
+    if (!hasLocalAllocUser && !canHaveSharedEncoding(op)) {
       LDBG("Load " << *op << " cannot have shared encoding");
       return false;
     }
@@ -174,7 +175,7 @@ public:
       }
     }
 #else
-    if (!canHaveSharedEncoding(cast<tt::LoadOp>(op))) {
+    if (!canHaveSharedEncoding(op)) {
       LDBG("Load " << *op << " cannot have shared encoding");
       return false;
     }
@@ -345,7 +346,7 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
       [&](Operation *op, Operation *finalUser, int distance) {
         if (!seen.insert(op).second || excluded.count(op))
           return;
-        if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op)) {
+        if (getPipelineLoad(op) || isTMALoad(op)) {
           if (!AssignLoadLatencies::isPipeliningBeneficial(
                   op, finalUser, axisInfoAnalysis, filterSmall))
             return;
@@ -398,7 +399,7 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
   // that are not directly used by dot ops.
   if (pipelineWithoutDot) {
     for (Operation &op : forOp.getBody()->without_terminator()) {
-      if (!isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op))
+      if (!getPipelineLoad(&op) && !isTMALoad(&op))
         dfs(&op, &op, 0);
     }
   }
