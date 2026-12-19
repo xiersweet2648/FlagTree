@@ -40,6 +40,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
 #endif
@@ -265,13 +268,21 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     asyncCopyOp.getMaskMutable().assign(mask);
     return op;
   }
-  if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
-    rewriter.setInsertionPoint(loadOp);
-    Value mask = getPredMask(rewriter, loadOp.getPtr().getType(),
-                             loadOp.getMask(), pred);
-    loadOp.getMaskMutable().assign(mask);
+  auto predicateMemory = [&](auto memoryOp) {
+    rewriter.setInsertionPoint(memoryOp);
+    Value mask = getPredMask(rewriter, memoryOp.getPtr().getType(),
+                             memoryOp.getMask(), pred);
+    memoryOp.getMaskMutable().assign(mask);
     return op;
-  }
+  };
+  if (auto loadOp = dyn_cast<tt::LoadOp>(op))
+    return predicateMemory(loadOp);
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto loadOp = dyn_cast<tt::warp::LoadOp>(op))
+    return predicateMemory(loadOp);
+  if (auto storeOp = dyn_cast<tt::warp::StoreOp>(op))
+    return predicateMemory(storeOp);
+#endif
   if (auto copyOp = dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(op)) {
     rewriter.setInsertionPoint(copyOp);
     Value mask = getPredMask(rewriter, copyOp.getPred().getType(),
@@ -337,13 +348,8 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     commit.getPredMutable().assign(mask);
     return op;
   }
-  if (auto storeOp = dyn_cast<tt::StoreOp>(op)) {
-    rewriter.setInsertionPoint(storeOp);
-    Value mask = getPredMask(rewriter, storeOp.getPtr().getType(),
-                             storeOp.getMask(), pred);
-    storeOp.getMaskMutable().assign(mask);
-    return op;
-  }
+  if (auto storeOp = dyn_cast<tt::StoreOp>(op))
+    return predicateMemory(storeOp);
   if (auto atomicRMWOp = dyn_cast<tt::AtomicRMWOp>(op)) {
     rewriter.setInsertionPoint(atomicRMWOp);
     Value mask = getPredMask(rewriter, atomicRMWOp.getPtr().getType(),
@@ -445,12 +451,33 @@ int mlir::triton::getCopyVecBytes(RankedTensorType registerTy,
 
 bool mlir::triton::canBeConvertedToAsyncLoad(
     tt::LoadOp loadOp, tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
-  assert(!isLoadFromTensorPtr(loadOp) &&
+  return canBeConvertedToAsyncLoad(loadOp, *getPipelineLoad(loadOp),
+                                  axisInfoAnalysis);
+}
+
+std::optional<tt::PipelineLoad> mlir::triton::getPipelineLoad(Operation *op) {
+  auto getOperands = [](auto load) -> PipelineLoad {
+    return {load.getPtr(), load.getMask(), load.getOther(), load.getCache(),
+            load.getEvict(), load.getIsVolatile()};
+  };
+  if (auto load = dyn_cast<tt::LoadOp>(op))
+    return getOperands(load);
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto load = dyn_cast<tt::warp::LoadOp>(op))
+    return getOperands(load);
+#endif
+  return std::nullopt;
+}
+
+bool mlir::triton::canBeConvertedToAsyncLoad(
+    Operation *op, const PipelineLoad &load,
+    ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  auto ptr = load.ptr;
+  assert(!isTensorPointerType(ptr.getType()) &&
          "Block ptr should have been lowered before this pass.");
-  auto ptr = loadOp.getPtr();
   unsigned vec = axisInfoAnalysis.getContiguity(ptr);
-  if (auto mask = loadOp.getMask())
-    vec = std::min<unsigned>(vec, axisInfoAnalysis.getMaskAlignment(mask));
+  if (load.mask)
+    vec = std::min<unsigned>(vec, axisInfoAnalysis.getMaskAlignment(load.mask));
 
   auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
   unsigned width = 0;
@@ -468,7 +495,7 @@ bool mlir::triton::canBeConvertedToAsyncLoad(
   // 2. It's likely that pipling small loads won't offer much performance
   //    improvement and may even hurt performance by increasing register
   //    pressure.
-  LDBG("Load " << *loadOp << " has width " << width);
+  LDBG("Load " << *op << " has width " << width);
   return width >= 32;
 }
 
@@ -572,7 +599,7 @@ bool mlir::triton::canBeAsyncLoad(Operation *op) {
   if (mlir::triton::isTMALoad(op)) {
     return true;
   }
-  assert(isa<tt::LoadOp>(op));
+  assert(getPipelineLoad(op));
   ttg::SharedEncodingTrait sharedEncoding = mlir::triton::getSharedEncoding(op);
   // Do not create async loads for small loads (cp.async requires at least 4
   // bytes)

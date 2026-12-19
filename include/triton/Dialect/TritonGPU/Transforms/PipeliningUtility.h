@@ -126,6 +126,19 @@ int getCopyVecBytes(RankedTensorType registerTy,
 bool canBeConvertedToAsyncLoad(
     triton::LoadOp loadOp, triton::ModuleAxisInfoAnalysis &axisInfoAnalysis);
 
+struct PipelineLoad {
+  Value ptr;
+  Value mask;
+  Value other;
+  CacheModifier cache;
+  EvictionPolicy evict;
+  bool isVolatile;
+};
+
+std::optional<PipelineLoad> getPipelineLoad(Operation *op);
+bool canBeConvertedToAsyncLoad(Operation *op, const PipelineLoad &load,
+                               ModuleAxisInfoAnalysis &axisInfoAnalysis);
+
 // Serialize the latencies of the operations in the loops into the latency
 // attribute.
 void serializeLatencies(ModuleOp module, DenseMap<Operation *, int> &opLatency);

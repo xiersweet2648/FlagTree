@@ -123,6 +123,15 @@ static bool hasSameLayout(Operation *op) {
   return op->hasTrait<OpTrait::SameOperandsAndResultEncoding>();
 }
 
+#ifdef __FLAGTREE_RLC_ENHANCE__
+static bool hasSameLoadStoreLayout(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::LoadOp, warp::StoreOp>(op))
+    return true;
+#endif
+  return op->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>();
+}
+#endif
 
 #ifdef __TLE__
 static bool touchesTleRemotePointerPath(Value value, DenseSet<Value> &visited) {
@@ -1096,10 +1105,8 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
       SmallVector<std::pair<Value, Attribute>> targets;
       collectUseTargets(use, encoding, targets);
       if (targets.empty() &&
-          (hasSameLayout(user) ||
-           user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>())) {
-        if (useProposal &&
-            user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>()) {
+          (hasSameLayout(user) || hasSameLoadStoreLayout(user))) {
+        if (useProposal && hasSameLoadStoreLayout(user)) {
           bool compatible = true;
           for (Value operand : user->getOperands()) {
             if (!isa<RankedTensorType>(operand.getType()))
@@ -1657,13 +1664,13 @@ static bool isEncodingUniformPureOp(Operation *op) {
 }
 
 static bool isBackwardPropagationForwardUser(Operation *op) {
-  if (isa<StoreOp, AtomicRMWOp, AtomicCASOp>(op))
+  if (isaLayoutOp<StoreOp, AtomicRMWOp, AtomicCASOp>(op))
     return true;
   return isRegionFreeElementwise(op) || isRegionFreeSameEncoding(op);
 }
 
 static bool isBackwardPropagationWritebackUser(Operation *op) {
-  return isa<StoreOp, AtomicRMWOp, AtomicCASOp>(op);
+  return isaLayoutOp<StoreOp, AtomicRMWOp, AtomicCASOp>(op);
 }
 
 static bool isBackwardPropagationTailUser(Operation *op, Value input) {
@@ -1982,11 +1989,27 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
   return targetContig * elementBits >= 32;
 }
 
-static bool preservesStoreMemoryAccess(StoreOp storeOp,
+static Value getStoredValue(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getValue();
+#endif
+  return cast<StoreOp>(op).getValue();
+}
+
+static Value getStoreMask(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getMask();
+#endif
+  return cast<StoreOp>(op).getMask();
+}
+
+static bool preservesStoreMemoryAccess(Operation *store,
                                        Attribute targetEncoding) {
   return preservesWritebackMemoryAccess(
-      dyn_cast<RankedTensorType>(storeOp.getPtr().getType()),
-      dyn_cast<RankedTensorType>(storeOp.getValue().getType()), targetEncoding,
+      dyn_cast<RankedTensorType>(getMemAccessPtr(store).getType()),
+      dyn_cast<RankedTensorType>(getStoredValue(store).getType()), targetEncoding,
       /*allowNarrowerContiguity=*/false);
 }
 
@@ -2216,17 +2239,17 @@ bool LayoutPropagation::solveSmallComponents() {
         return collectRetaggableStoreValue(proposal, operand, encoding);
       return collectStoreAddressOperand(proposal, operand, encoding);
     };
-    if (auto storeOp = dyn_cast<StoreOp>(user)) {
-      if (!preservesStoreMemoryAccess(storeOp, encoding))
+    if (isaLayoutOp<StoreOp>(user)) {
+      if (!preservesStoreMemoryAccess(user, encoding))
         return false;
+      Value ptr = getMemAccessPtr(user);
       if (!storeRetagCoalesces(
-              dyn_cast<RankedTensorType>(storeOp.getPtr().getType()), encoding))
+              dyn_cast<RankedTensorType>(ptr.getType()), encoding))
         return false;
-      if (!collectOperand(storeOp.getValue()) ||
-          !collectOperand(storeOp.getPtr()))
+      if (!collectOperand(getStoredValue(user)) || !collectOperand(ptr))
         return false;
-      if (storeOp.getMask())
-        return collectOperand(storeOp.getMask());
+      if (Value mask = getStoreMask(user))
+        return collectOperand(mask);
       return true;
     }
     auto atomicOp = dyn_cast<AtomicRMWOp>(user);
@@ -2303,7 +2326,7 @@ bool LayoutPropagation::solveSmallComponents() {
       // Expensive (coalesced) writebacks are fine to retag as well: the
       // terminal collector only accepts encodings that preserve the memory
       // access pattern.
-      if (isa<StoreOp, AtomicRMWOp>(user))
+      if (isaLayoutOp<StoreOp, AtomicRMWOp>(user))
         return collectWritebackTerminal(proposal, user, value, encoding);
       return false;
     }
@@ -2316,7 +2339,7 @@ bool LayoutPropagation::solveSmallComponents() {
     if (!hasSingleUse(result))
       return false;
     Operation *user = *result.getUsers().begin();
-    if (!isa<StoreOp, AtomicRMWOp>(user))
+    if (!isaLayoutOp<StoreOp, AtomicRMWOp>(user))
       return false;
 
     Value src = cvtOp.getSrc();
@@ -2663,8 +2686,7 @@ int64_t LayoutPropagation::getUseConversionCost(Value value, OpOperand &use,
   // types fixed during rewrite.  A candidate that differs from the current use
   // type will need a convert on this use.
   if (targets.empty() &&
-      (hasSameLayout(user) ||
-       user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>())) {
+      (hasSameLayout(user) || hasSameLoadStoreLayout(user))) {
     auto useType = dyn_cast<RankedTensorType>(value.getType());
     if (useType && useType.getEncoding() != encoding)
       cost += cvtUnitCost;
@@ -2872,10 +2894,10 @@ void LayoutPropagation::rewriteRegion(Region &region) {
         // baseline per-operand remap (which converts the value back).
         Attribute storeEncoding;
         if (enableSmallComponentSolving) {
-          if (auto storeOp = dyn_cast<StoreOp>(&op)) {
-            if (smallComponentPreferredEncoding.contains(storeOp.getValue())) {
-              if (auto it = layouts.find(storeOp.getValue());
-                  it != layouts.end()) {
+          if (isaLayoutOp<StoreOp>(&op)) {
+            Value stored = getStoredValue(&op);
+            if (smallComponentPreferredEncoding.contains(stored)) {
+              if (auto it = layouts.find(stored); it != layouts.end()) {
                 Attribute candidate = *it->second.encodings.begin();
                 bool allOperandsMatch =
                     llvm::all_of(op.getOpOperands(), [&](OpOperand &operand) {
