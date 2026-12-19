@@ -326,6 +326,7 @@ macro(flagtree_configure_flir_dependency)
     add_subdirectory(third_party/flir/lib/Dialect/WarpIR)
     add_subdirectory(third_party/flir/include/mlir-ext/Conversion)
     add_subdirectory(third_party/flir/lib/Conversion/CommonIRToWarpIR)
+    add_subdirectory(third_party/flir/lib/Conversion/WarpIRToTritonGPUOrLLVM)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "tsingmicro")

@@ -57,6 +57,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 #include <deque>
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include <optional>
@@ -465,6 +468,10 @@ bool isLayoutAnchor(Operation *op) {
     return true;
   if (isa<LoadOp, StoreOp>(op))
     return isExpensiveLoadOrStore(op);
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::LoadOp, warp::StoreOp>(op))
+    return isExpensiveLoadOrStore(op);
+#endif
   if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
           AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
     return true;

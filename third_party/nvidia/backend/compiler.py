@@ -684,7 +684,7 @@ please share the reproducer above with Triton project.
         capability = self._parse_arch(options.arch)
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options, capability)
-            if COMMON_IR_ENABLED:
+            if COMMON_IR_ENABLED and options.num_warps == 1 and options.num_ctas == 1:
                 stages["warpir"] = lambda src, metadata: self.make_warpir(src, metadata, options, capability)
             stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options, capability)
         elif language == Language.GLUON:

@@ -24,6 +24,9 @@
  */
 
 #include "triton/Dialect/TritonGPU/Transforms/CoalesceUtils.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -98,7 +101,11 @@ BlockedEncodingAttr buildCoalescedEncoding(
   perThread = std::min<int>(perThread, std::max(numElems / numThreads, 1));
   LDBG("perThread: " << perThread);
 
-  if (!dyn_cast<triton::LoadOp>(op)) {
+  bool isLoad = isa<triton::LoadOp>(op);
+#ifdef __FLAGTREE_COMMON_IR__
+  isLoad |= isa<warp::LoadOp>(op);
+#endif
+  if (!isLoad) {
     // For ops that can result in a global memory write, we should enforce
     // that each thread handles at most 128 bits, which is the widest
     // available vectorized store op; otherwise, the store will have "gaps"

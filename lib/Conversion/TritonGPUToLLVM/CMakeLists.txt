@@ -43,3 +43,7 @@ add_triton_library(TritonGPUToLLVM
     TritonGPUTransforms
     TritonNvidiaGPUTransforms
 )
+
+if(FLAGTREE_COMMON_IR_ENABLED)
+    target_link_libraries(TritonGPUToLLVM PUBLIC WarpIRToTritonGPUOrLLVM)
+endif()

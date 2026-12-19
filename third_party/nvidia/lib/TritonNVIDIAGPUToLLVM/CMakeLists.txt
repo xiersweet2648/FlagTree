@@ -52,3 +52,7 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     MLIRUBToLLVM
     ${_TLE_LIBS}
 )
+
+if(FLAGTREE_COMMON_IR_ENABLED)
+    target_link_libraries(TritonNVIDIAGPUToLLVM PUBLIC WarpIRToTritonGPUOrLLVM)
+endif()

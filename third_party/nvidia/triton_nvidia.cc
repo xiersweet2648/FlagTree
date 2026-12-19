@@ -105,9 +105,16 @@ void init_triton_nvidia_passes_commonir(py::module &&m) {
 }
 
 void init_triton_nvidia_passes_warpir(py::module &&m) {
-  ADD_PASS_OPTION_WRAPPER_4("add_to_warpir",
-                            mlir::triton::warp::createCommonIRToWarpIR,
-                            const std::string &, int, int, int);
+  m.def("add_to_warpir",
+        [](mlir::PassManager &pm, const std::string &target, int numWarps,
+           int threadsPerWarp, int numCTAs) {
+          mlir::triton::warp::CommonIRToWarpIROptions options;
+          options.target = target;
+          options.numWarps = numWarps;
+          options.threadsPerWarp = threadsPerWarp;
+          options.numCTAs = numCTAs;
+          pm.addPass(mlir::triton::warp::createCommonIRToWarpIR(options));
+        });
 }
 #endif
 

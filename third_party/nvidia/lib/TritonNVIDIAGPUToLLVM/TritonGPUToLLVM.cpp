@@ -1,6 +1,9 @@
 #include "Dialect/NVGPU/IR/Dialect.h"
 #include "TritonNVIDIAGPUToLLVM/Passes.h"
 #include "TritonNVIDIAGPUToLLVM/Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
+#endif
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
@@ -81,6 +84,9 @@ public:
     addIllegalDialect<triton::TritonDialect>();
     addIllegalDialect<triton::gpu::TritonGPUDialect>();
     addIllegalDialect<triton::nvidia_gpu::TritonNvidiaGPUDialect>();
+#ifdef __FLAGTREE_COMMON_IR__
+    addIllegalDialect<triton::warp::WarpIRDialect>();
+#endif
     addIllegalDialect<mlir::gpu::GPUDialect>();
 #ifdef __TLE__
     addIllegalDialect<tle::TleDialect>();
@@ -144,6 +150,9 @@ struct ConvertTritonGPUToLLVM
     mlir::LowerToLLVMOptions option(context);
     option.overrideIndexBitwidth(32);
     TritonGPUToLLVMTypeConverter typeConverter(context, option, targetInfo);
+#ifdef __FLAGTREE_COMMON_IR__
+    triton::warp::addWarpTensorToLLVMTypeConversion(typeConverter);
+#endif
 
     // Lower functions
     TritonLLVMFunctionConversionTarget funcTarget(*context);

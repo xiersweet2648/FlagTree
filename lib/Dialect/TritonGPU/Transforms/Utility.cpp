@@ -24,6 +24,9 @@
  */
 
 #include "triton/Analysis/Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 
 #include <fstream>
 
@@ -226,6 +229,12 @@ SmallVector<unsigned, 4> argSort(const SmallVector<int64_t> &arr) {
 }
 
 Value getMemAccessPtr(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto load = dyn_cast<warp::LoadOp>(op))
+    return load.getPtr();
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getPtr();
+#endif
   if (auto ld = dyn_cast<triton::LoadOp>(op))
     return ld.getPtr();
   if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op))
@@ -746,17 +755,19 @@ Attribute inferDstEncoding(Operation *op, Attribute encoding) {
 }
 
 bool isExpensiveLoadOrStore(Operation *op) {
+  Value ptr = getMemAccessPtr(op);
+  assert(ptr && "expected a memory operation");
   // Case 1: Pointer of tensor is always expensive
-  auto operandType = op->getOperand(0).getType();
+  auto operandType = ptr.getType();
   if (triton::isTensorPointerType(operandType))
     return true;
   // Case 2a: A size 1 tensor is not expensive since all threads will load the
   // same
-  if (isSingleValue(op->getOperand(0)))
+  if (isSingleValue(ptr))
     return false;
   // Case 2b: Tensor of pointers has more threads than elements
   // we can presume a high hit-rate that makes it cheap to load
-  auto ptrType = cast<RankedTensorType>(op->getOperand(0).getType());
+  auto ptrType = cast<RankedTensorType>(ptr.getType());
   auto mod = op->getParentOfType<ModuleOp>();
   int numWarps = triton::gpu::lookupNumWarps(op);
   int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
@@ -770,6 +781,10 @@ bool isExpensiveToRemat(Operation *op, Attribute &targetEncoding) {
     return true;
   if (isa<triton::LoadOp, triton::StoreOp>(op))
     return isExpensiveLoadOrStore(op);
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::LoadOp, warp::StoreOp>(op))
+    return isExpensiveLoadOrStore(op);
+#endif
   if (isa<triton::CatOp>(op))
     return triton::gpu::isExpensiveCat(cast<triton::CatOp>(op), targetEncoding);
   if (isa<triton::gpu::AsyncCopyGlobalToLocalOp, triton::AtomicRMWOp,

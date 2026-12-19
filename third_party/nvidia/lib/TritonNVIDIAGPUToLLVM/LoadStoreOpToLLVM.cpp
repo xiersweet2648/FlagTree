@@ -13,6 +13,10 @@
 
 #include "PatternTritonGPUOpToLLVM.h"
 #include "Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRLayout.h"
+#include "mlir-ext/Conversion/WarpIRToTritonGPUOrLLVM/WarpIRToLLVM.h"
+#endif
 #ifdef __TLE__
 #include "tle/dialect/include/Conversion/TleToLLVM/RemotePointerUtils.h"
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
@@ -30,6 +34,7 @@
 
 #include <cassert>
 #include <optional>
+#include <type_traits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -181,6 +186,18 @@ Value createCachePolicy(triton::EvictionPolicy opEvict,
   return policyRet;
 }
 
+// NVIDIA's lane and register calculations use TritonGPU's layout interfaces.
+static Type getLoadStoreLayoutType(Type type) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+    if (auto layout =
+            dyn_cast_or_null<warp::DistributionAttr>(tensor.getEncoding()))
+      return tensor.cloneWithEncoding(warp::asBlockedEncoding(layout));
+  }
+#endif
+  return type;
+}
+
 // Contains some helper functions for both Load and Store conversions.
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const NVIDIA::TargetInfo &targetInfo,
@@ -257,23 +274,25 @@ protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
 };
 
-struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
-                          public LoadStoreConversionBase {
-  LoadOpConversion(LLVMTypeConverter &converter,
-                   const NVIDIA::TargetInfo &targetInfo, int computeCapability,
-                   ModuleAxisInfoAnalysis &axisAnalysisPass,
-                   PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::LoadOp>(converter, benefit),
-        computeCapability(computeCapability),
-        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+struct LoadOpLowering : public LoadStoreConversionBase {
+  LoadOpLowering(LLVMTypeConverter &converter,
+                 const NVIDIA::TargetInfo &targetInfo, int computeCapability,
+                 ModuleAxisInfoAnalysis &axisAnalysisPass)
+      : LoadStoreConversionBase(targetInfo, axisAnalysisPass),
+        typeConverter(&converter), computeCapability(computeCapability) {}
 
-  LogicalResult
-  matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto ctx = getContext();
+  template <typename Op>
+  LogicalResult lower(Op op, typename Op::Adaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const {
+    auto *ctx = rewriter.getContext();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto typeConverter = getTypeConverter();
+    auto indexConstant = [&](int64_t value) {
+      Type type = typeConverter->getIndexType();
+      return LLVM::ConstantOp::create(rewriter, loc, type,
+                                      rewriter.getIntegerAttr(type, value))
+          .getResult();
+    };
 
     // original values
     Value ptr = op.getPtr();
@@ -292,22 +311,26 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     // Determine the vectorization size
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(op.getType()));
-    unsigned vec = getVectorSize(ptr);
+    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    // AxisInfo's vectorization queries require GPU encodings on the SSA
+    // values. Use scalar accesses when lowering a WarpIR encoding directly.
+    bool canVectorize = layoutType == ptr.getType();
+    unsigned vec = canVectorize ? getVectorSize(ptr) : 1;
 #ifdef __TLE__
-    if (!llMask)
+    if (canVectorize && !llMask)
       vec = getTleSharedPointerVectorSize(ptr, vec);
 #endif
-    unsigned numElems = getTotalElemsPerThread(ptr.getType());
+    unsigned numElems = getTotalElemsPerThread(layoutType);
     unsigned vecOrig = vec;
+    unsigned maskAlign = llMask && canVectorize ? getMaskAlignment(mask) : 1;
     if (llMask) {
-      LLVM_DEBUG(DBGS() << "vec = " << vec
-                        << " mask_alignment = " << getMaskAlignment(mask));
-      vec = std::min<size_t>(vec, getMaskAlignment(mask));
+      LLVM_DEBUG(DBGS() << "vec = " << vec << " mask_alignment = " << maskAlign);
+      vec = std::min(vec, maskAlign);
       LLVM_DEBUG(llvm::dbgs() << " vec = " << vec << '\n');
     }
 
     if (vec == 1 && numElems > 1) {
-      int maskValue = !llMask ? -1 : getMaskAlignment(mask);
+      int maskValue = llMask ? static_cast<int>(maskAlign) : -1;
       op->emitRemark() << "Warning: vectorization fails vec = " << vec
                        << " origin vec = " << vecOrig
                        << " numElems = " << numElems << " mask is " << maskValue
@@ -356,7 +379,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     const int numVecs = numElems / vec;
 
     // Load redundantly in all dims except reg
-    auto freeVarMasks = getFreeVariableMasks(ptr.getType());
+    auto freeVarMasks = getFreeVariableMasks(layoutType);
     uint32_t regMask = freeVarMasks[str_attr("reg")];
 
     LDBG("LoadOp numElems = " << numElems << " vec = " << vec
@@ -415,11 +438,10 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
           Value v = b.undef(vecTy);
           for (size_t s = 0; s < size; ++s) {
             Value falseVal = otherElems[vecStart + ii * size + s];
-            Value sVal = createIndexAttrConstant(
-                rewriter, loc, typeConverter->getIndexType(), s);
+            Value sVal = indexConstant(s);
             v = b.insert_element(vecTy, v, falseVal, sVal);
           }
-          v = b.bitcast(v, IntegerType::get(getContext(), width));
+          v = b.bitcast(v, IntegerType::get(ctx, width));
 
           PTXInstr::Operand *opr{};
 
@@ -510,9 +532,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
 #endif
 
       // Create inline ASM signature
-      SmallVector<Type> retTys(nWords, IntegerType::get(getContext(), width));
+      SmallVector<Type> retTys(nWords, IntegerType::get(ctx, width));
       Type retTy = retTys.size() > 1
-                       ? LLVM::LLVMStructType::getLiteral(getContext(), retTys)
+                       ? LLVM::LLVMStructType::getLiteral(ctx, retTys)
                        : retTys[0];
 
       Value ret = ptxBuilder.launch(rewriter, loc, retTy);
@@ -522,7 +544,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       for (unsigned int ii = 0; ii < nWords; ++ii) {
         Value curr;
         if (isa<LLVM::LLVMStructType>(retTy)) {
-          curr = b.extract_val(IntegerType::get(getContext(), width), ret, ii);
+          curr = b.extract_val(IntegerType::get(ctx, width), ret, ii);
         } else {
           curr = ret;
         }
@@ -532,8 +554,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       }
       int tmp = width / valueElemNBits;
       for (size_t ii = 0; ii < vec; ++ii) {
-        Value vecIdx = createIndexAttrConstant(
-            rewriter, loc, typeConverter->getIndexType(), ii % tmp);
+        Value vecIdx = indexConstant(ii % tmp);
         Value loaded = b.extract_element(valueElemTy, rets[ii / tmp], vecIdx);
         loadedVals.push_back(loaded);
       }
@@ -546,22 +567,20 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     return success();
   }
 
+  LLVMTypeConverter *typeConverter;
   int computeCapability;
 };
 
-struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
-                           public LoadStoreConversionBase {
-  StoreOpConversion(LLVMTypeConverter &converter,
-                    const NVIDIA::TargetInfo &targetInfo, int computeCapability,
-                    ModuleAxisInfoAnalysis &axisAnalysisPass,
-                    PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::StoreOp>(converter, benefit),
-        computeCapability(computeCapability),
-        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+struct StoreOpLowering : public LoadStoreConversionBase {
+  StoreOpLowering(LLVMTypeConverter &converter,
+                  const NVIDIA::TargetInfo &targetInfo, int computeCapability,
+                  ModuleAxisInfoAnalysis &axisAnalysisPass)
+      : LoadStoreConversionBase(targetInfo, axisAnalysisPass),
+        typeConverter(&converter), computeCapability(computeCapability) {}
 
-  LogicalResult
-  matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
+  template <typename Op>
+  LogicalResult lower(Op op, typename Op::Adaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const {
     Value ptr = op.getPtr();
     Value value = op.getValue();
 
@@ -577,8 +596,25 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     Type valueElemTy =
         typeConverter->convertType(getElementTypeOrSelf(valueTy));
 
-    unsigned vec = getVectorSize(ptr);
-    unsigned elemsPerThread = getTotalElemsPerThread(ptr.getType());
+#ifdef __FLAGTREE_COMMON_IR__
+    BoolAttr volatileAttr;
+    if constexpr (std::is_same_v<Op, warp::StoreOp>)
+      volatileAttr = op.getIsVolatileAttr();
+    else
+      volatileAttr = op->template getAttrOfType<BoolAttr>("tt.is_volatile");
+    bool isVolatile = volatileAttr && volatileAttr.getValue();
+    if (isVolatile &&
+        (op.getCache() != triton::CacheModifier::NONE ||
+         op.getEvict() != triton::EvictionPolicy::NORMAL))
+      return op.emitOpError(
+          "volatile stores cannot use cache or eviction modifiers");
+#else
+    constexpr bool isVolatile = false;
+#endif
+    Type layoutType = getLoadStoreLayoutType(ptr.getType());
+    bool canVectorize = layoutType == ptr.getType();
+    unsigned vec = canVectorize && !isVolatile ? getVectorSize(ptr) : 1;
+    unsigned elemsPerThread = getTotalElemsPerThread(layoutType);
 
 #ifdef __TLE__
     auto ptrElems = unpackLLElements(loc, llPtr, rewriter);
@@ -588,7 +624,10 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     const bool isClusterSharedPtr =
         inferPtrAddrSpace(ptrElems).value_or(1) ==
         static_cast<unsigned>(NVVM::NVVMMemorySpace::SharedCluster);
-    vec = getTleSharedPointerVectorSize(ptr, vec);
+    if (isVolatile && isSharedPtr)
+      return op.emitOpError("expected global memory for a volatile store");
+    if (canVectorize)
+      vec = getTleSharedPointerVectorSize(ptr, vec);
 #else
     auto ptrElems = unpackLLElements(loc, llPtr, rewriter);
     auto valueElems = unpackLLElements(loc, llValue, rewriter);
@@ -597,18 +636,18 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
 
     // Determine the vectorization size
     unsigned vecOrig = vec;
+    unsigned maskAlign =
+        llMask && canVectorize ? getMaskAlignment(op.getMask()) : 1;
     SmallVector<Value> maskElems;
     if (llMask) {
-      Value mask = op.getMask();
       maskElems = unpackLLElements(loc, llMask, rewriter);
       assert(valueElems.size() == maskElems.size());
 
-      unsigned maskAlign = getMaskAlignment(mask);
       vec = std::min(vec, maskAlign);
     }
 
     if (vec == 1 && elemsPerThread > 1) {
-      int mask = !llMask ? -1 : getMaskAlignment(op.getMask());
+      int mask = llMask ? static_cast<int>(maskAlign) : -1;
       op->emitRemark() << "Warning: vectorization fails vec = " << vec
                        << " origin vec = " << vecOrig
                        << " elemsPerThread = " << elemsPerThread << " mask is "
@@ -619,7 +658,7 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
         std::max<int>(1, valueElemTy.getIntOrFloatBitWidth() / 8);
     const size_t valueElemNBits = dtsize * 8;
 
-    auto freeVarMasks = getFreeVariableMasks(ptr.getType());
+    auto freeVarMasks = getFreeVariableMasks(layoutType);
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
     uint32_t regMask = freeVarMasks[str_attr("reg")];
@@ -699,7 +738,7 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
         ptxStoreInstr->o("shared::cluster", isClusterSharedPtr)
             .o("shared", !isClusterSharedPtr);
       } else {
-        ptxStoreInstr->global()
+        ptxStoreInstr->o("volatile", isVolatile).global()
             .o("wb", op.getCache() == triton::CacheModifier::WB)
             .o("cg", op.getCache() == triton::CacheModifier::CG)
             .o("cs", op.getCache() == triton::CacheModifier::CS)
@@ -730,7 +769,8 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
 
       auto &ptxStoreInstr =
           ptxBuilder.create("st")
-              ->global()
+              ->o("volatile", isVolatile)
+              .global()
               .o("wb", op.getCache() == triton::CacheModifier::WB)
               .o("cg", op.getCache() == triton::CacheModifier::CG)
               .o("cs", op.getCache() == triton::CacheModifier::CS)
@@ -760,7 +800,25 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     return success();
   }
 
+  LLVMTypeConverter *typeConverter;
   int computeCapability;
+};
+
+template <typename Op, typename Lowering>
+struct MemoryOpConversion : public ConvertOpToLLVMPattern<Op> {
+  using Adaptor = typename Op::Adaptor;
+
+  MemoryOpConversion(LLVMTypeConverter &converter, PatternBenefit benefit,
+                     Lowering lower)
+      : ConvertOpToLLVMPattern<Op>(converter, benefit), lowering(lower) {}
+
+  LogicalResult
+  matchAndRewrite(Op op, Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    return lowering.lower(op, adaptor, rewriter);
+  }
+
+  Lowering lowering;
 };
 
 void createBarrier(ConversionPatternRewriter &rewriter, Location loc,
@@ -2168,8 +2226,26 @@ void mlir::triton::NVIDIA::populateLoadStoreOpToLLVMPatterns(
       typeConverter, targetInfo, computeCapability, axisInfoAnalysis, benefit);
   patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, benefit);
-  patterns.add<LoadOpConversion, StoreOpConversion>(
-      typeConverter, targetInfo, computeCapability, axisInfoAnalysis, benefit);
+  LoadOpLowering load(typeConverter, targetInfo, computeCapability,
+                      axisInfoAnalysis);
+  StoreOpLowering store(typeConverter, targetInfo, computeCapability,
+                        axisInfoAnalysis);
+  patterns.add<MemoryOpConversion<triton::LoadOp, LoadOpLowering>>(
+      typeConverter, benefit, load);
+  patterns.add<MemoryOpConversion<triton::StoreOp, StoreOpLowering>>(
+      typeConverter, benefit, store);
+#ifdef __FLAGTREE_COMMON_IR__
+  warp::populateWarpIRToLLVMMemoryPatterns(
+      typeConverter, patterns, benefit,
+      [load](warp::LoadOp op, warp::LoadOp::Adaptor adaptor,
+             ConversionPatternRewriter &rewriter) {
+        return load.lower(op, adaptor, rewriter);
+      },
+      [store](warp::StoreOp op, warp::StoreOp::Adaptor adaptor,
+              ConversionPatternRewriter &rewriter) {
+        return store.lower(op, adaptor, rewriter);
+      });
+#endif
   patterns.add<AsyncCommitGroupOpConversion, AsyncWaitOpConversion,
                AsyncCopyMbarrierArriveOpConversion>(typeConverter, benefit);
   patterns.add<AsyncTMACopyGlobalToLocalOpConversion,
