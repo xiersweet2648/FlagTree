@@ -86,6 +86,49 @@ static constexpr bool kEnableStoreLayoutRematerialization = true;
 
 namespace {
 
+// WarpIR view and memory ops follow the same layout rules once their
+// encodings have been normalized at the TritonGPU boundary.
+template <typename... Ops>
+static bool isaLayoutOp(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if constexpr ((std::is_same_v<Ops, ExpandDimsOp> || ...)) {
+    if (isa<warp::ExpandDimsOp>(op))
+      return true;
+  }
+  if constexpr ((std::is_same_v<Ops, BroadcastOp> || ...)) {
+    if (isa<warp::BroadcastOp>(op))
+      return true;
+  }
+  if constexpr ((std::is_same_v<Ops, LoadOp> || ...)) {
+    if (isa<warp::LoadOp>(op))
+      return true;
+  }
+  if constexpr ((std::is_same_v<Ops, StoreOp> || ...)) {
+    if (isa<warp::StoreOp>(op))
+      return true;
+  }
+#endif
+  return isa<Ops...>(op);
+}
+
+static bool hasSameLayout(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::BroadcastOp>(op))
+    return true;
+#endif
+  return op->hasTrait<OpTrait::SameOperandsAndResultEncoding>();
+}
+
+#ifdef __FLAGTREE_RLC_ENHANCE__
+static bool hasSameLoadStoreLayout(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::LoadOp, warp::StoreOp>(op))
+    return true;
+#endif
+  return op->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>();
+}
+#endif
+
 #ifdef __TLE__
 static bool touchesTleRemotePointerPath(Value value, DenseSet<Value> &visited) {
   if (!visited.insert(value).second)
@@ -640,9 +683,9 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
         continue;
       }
     }
-    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+    if (hasSameLayout(user) ||
         user->hasTrait<OpTrait::Elementwise>() ||
-        isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+        isaLayoutOp<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
             ConvertLayoutOp>(user)) {
       setEncoding(user->getResults(), info, changed, user);
       continue;
@@ -912,11 +955,11 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
     return true;
   }
 
-  if (auto expandOp = dyn_cast<ExpandDimsOp>(defOp)) {
+  if (isaLayoutOp<ExpandDimsOp, BroadcastOp>(defOp)) {
     Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
     if (!srcEncoding)
       return false;
-    return collectProducerClosure(proposal, expandOp.getSrc(), srcEncoding,
+    return collectProducerClosure(proposal, defOp->getOperand(0), srcEncoding,
                                   depth - 1, stopAtConvertSrc, allowBlockArgs);
   }
 
@@ -930,16 +973,8 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
                                   depth - 1, stopAtConvertSrc, allowBlockArgs);
   }
 
-  if (auto broadcastOp = dyn_cast<BroadcastOp>(defOp)) {
-    Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
-    if (!srcEncoding)
-      return false;
-    return collectProducerClosure(proposal, broadcastOp.getSrc(), srcEncoding,
-                                  depth - 1, stopAtConvertSrc, allowBlockArgs);
-  }
-
   if (defOp->hasTrait<OpTrait::Elementwise>() ||
-      defOp->hasTrait<OpTrait::SameOperandsAndResultEncoding>()) {
+      hasSameLayout(defOp)) {
     Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
     if (!srcEncoding)
       return false;
@@ -1066,10 +1101,8 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
       SmallVector<std::pair<Value, Attribute>> targets;
       collectUseTargets(use, encoding, targets);
       if (targets.empty() &&
-          (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-           user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>())) {
-        if (useProposal &&
-            user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>()) {
+          (hasSameLayout(user) || hasSameLoadStoreLayout(user))) {
+        if (useProposal && hasSameLoadStoreLayout(user)) {
           bool compatible = true;
           for (Value operand : user->getOperands()) {
             if (!isa<RankedTensorType>(operand.getType()))
@@ -1378,9 +1411,9 @@ bool LayoutPropagation::proposalTouchesReductionOrScan(
       if (isLayoutAnchor(user) ||
           isa<scf::ForOp, scf::WhileOp, scf::IfOp>(user))
         continue;
-      if (!(user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+      if (!(hasSameLayout(user) ||
             user->hasTrait<OpTrait::Elementwise>() ||
-            isa<ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+            isaLayoutOp<ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
                 ConvertLayoutOp>(user)))
         continue;
       for (Value result : user->getResults()) {
@@ -1487,18 +1520,18 @@ bool LayoutPropagation::proposalHasRiskyScalarSideOutput(
         if (!isa<RankedTensorType>(outType) &&
             (outType.isF16() || outType.isBF16())) {
           for (Operation *truncUser : truncOp.getOut().getUsers())
-            if (isa<StoreOp>(truncUser))
+            if (isaLayoutOp<StoreOp>(truncUser))
               return true;
         }
         continue;
       }
 
-      if (isa<StoreOp>(user))
+      if (isaLayoutOp<StoreOp>(user))
         continue;
 
-      if (!(user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+      if (!(hasSameLayout(user) ||
             user->hasTrait<OpTrait::Elementwise>() ||
-            isa<ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, ReduceOp,
+            isaLayoutOp<ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, ReduceOp,
                 ConvertLayoutOp>(user)))
         continue;
       if (isLayoutAnchor(user) && !isa<ReduceOp, ReshapeOp>(user))
@@ -1523,7 +1556,7 @@ bool LayoutPropagation::proposalHasRankChangingLayoutBridge(
     if (!defOp)
       continue;
 
-    if (isa<ExpandDimsOp, BroadcastOp>(defOp)) {
+    if (isaLayoutOp<ExpandDimsOp, BroadcastOp>(defOp)) {
       auto resultType = dyn_cast<RankedTensorType>(value.getType());
       bool changesShape =
           llvm::any_of(defOp->getOperands(), [&](Value operand) {
@@ -1583,7 +1616,7 @@ static bool isRegionFreeElementwise(Operation *op) {
 }
 
 static bool isRegionFreeSameEncoding(Operation *op) {
-  return op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+  return hasSameLayout(op) &&
          op->getNumRegions() == 0;
 }
 
@@ -1596,7 +1629,7 @@ static bool isRegionFreeSameEncoding(Operation *op) {
 static bool isEncodingUniformPureOp(Operation *op) {
   if (op->getNumRegions() != 0 || !isMemoryEffectFree(op))
     return false;
-  if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+  if (hasSameLayout(op) ||
       op->hasTrait<OpTrait::Elementwise>() || isa<ConvertLayoutOp>(op))
     return false;
 
@@ -1627,13 +1660,13 @@ static bool isEncodingUniformPureOp(Operation *op) {
 }
 
 static bool isBackwardPropagationForwardUser(Operation *op) {
-  if (isa<StoreOp, AtomicRMWOp, AtomicCASOp>(op))
+  if (isaLayoutOp<StoreOp, AtomicRMWOp, AtomicCASOp>(op))
     return true;
   return isRegionFreeElementwise(op) || isRegionFreeSameEncoding(op);
 }
 
 static bool isBackwardPropagationWritebackUser(Operation *op) {
-  return isa<StoreOp, AtomicRMWOp, AtomicCASOp>(op);
+  return isaLayoutOp<StoreOp, AtomicRMWOp, AtomicCASOp>(op);
 }
 
 static bool isBackwardPropagationTailUser(Operation *op, Value input) {
@@ -1703,8 +1736,8 @@ static bool isBackwardPropagationSourceCandidate(Operation *op) {
   if (isRegionFreeSameEncoding(op))
     return !hasBoundaryTensorOperand(op);
 
-  if (auto expandOp = dyn_cast<ExpandDimsOp>(op)) {
-    Value src = expandOp.getSrc();
+  if (isaLayoutOp<ExpandDimsOp>(op)) {
+    Value src = op->getOperand(0);
     if (!hasSingleUse(src) || isFrozenLayoutValue(src))
       return false;
     Operation *srcDef = src.getDefiningOp();
@@ -1736,7 +1769,7 @@ static bool producerConeReachesReduce(Value value, int depth) {
   if (isa<ReduceOp>(def))
     return true;
   if (!(isRegionFreeElementwise(def) || isRegionFreeSameEncoding(def) ||
-        isa<ExpandDimsOp, BroadcastOp>(def)))
+        isaLayoutOp<ExpandDimsOp, BroadcastOp>(def)))
     return false;
   for (Value operand : def->getOperands())
     if (isa<RankedTensorType>(operand.getType()) &&
@@ -1952,11 +1985,27 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
   return targetContig * elementBits >= 32;
 }
 
-static bool preservesStoreMemoryAccess(StoreOp storeOp,
+static Value getStoredValue(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getValue();
+#endif
+  return cast<StoreOp>(op).getValue();
+}
+
+static Value getStoreMask(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getMask();
+#endif
+  return cast<StoreOp>(op).getMask();
+}
+
+static bool preservesStoreMemoryAccess(Operation *store,
                                        Attribute targetEncoding) {
   return preservesWritebackMemoryAccess(
-      dyn_cast<RankedTensorType>(storeOp.getPtr().getType()),
-      dyn_cast<RankedTensorType>(storeOp.getValue().getType()), targetEncoding,
+      dyn_cast<RankedTensorType>(getMemAccessPtr(store).getType()),
+      dyn_cast<RankedTensorType>(getStoredValue(store).getType()), targetEncoding,
       /*allowNarrowerContiguity=*/false);
 }
 
@@ -2186,17 +2235,17 @@ bool LayoutPropagation::solveSmallComponents() {
         return collectRetaggableStoreValue(proposal, operand, encoding);
       return collectStoreAddressOperand(proposal, operand, encoding);
     };
-    if (auto storeOp = dyn_cast<StoreOp>(user)) {
-      if (!preservesStoreMemoryAccess(storeOp, encoding))
+    if (isaLayoutOp<StoreOp>(user)) {
+      if (!preservesStoreMemoryAccess(user, encoding))
         return false;
+      Value ptr = getMemAccessPtr(user);
       if (!storeRetagCoalesces(
-              dyn_cast<RankedTensorType>(storeOp.getPtr().getType()), encoding))
+              dyn_cast<RankedTensorType>(ptr.getType()), encoding))
         return false;
-      if (!collectOperand(storeOp.getValue()) ||
-          !collectOperand(storeOp.getPtr()))
+      if (!collectOperand(getStoredValue(user)) || !collectOperand(ptr))
         return false;
-      if (storeOp.getMask())
-        return collectOperand(storeOp.getMask());
+      if (Value mask = getStoreMask(user))
+        return collectOperand(mask);
       return true;
     }
     auto atomicOp = dyn_cast<AtomicRMWOp>(user);
@@ -2235,18 +2284,18 @@ bool LayoutPropagation::solveSmallComponents() {
           return false;
         continue;
       }
-      if (auto expandOp = dyn_cast<ExpandDimsOp>(user)) {
-        Attribute dstEncoding = inferDstEncoding(expandOp, encoding);
+      if (isaLayoutOp<ExpandDimsOp>(user)) {
+        Attribute dstEncoding = inferDstEncoding(user, encoding);
         if (!dstEncoding)
           return false;
-        value = expandOp.getResult();
+        value = user->getResult(0);
         encoding = dstEncoding;
         if (!addProposalValue(proposal, value, encoding))
           return false;
         continue;
       }
-      if (auto broadcastOp = dyn_cast<BroadcastOp>(user)) {
-        value = broadcastOp.getResult();
+      if (isaLayoutOp<BroadcastOp>(user)) {
+        value = user->getResult(0);
         if (!hasSingleUse(value))
           return false;
         if (!addProposalValue(proposal, value, encoding))
@@ -2273,7 +2322,7 @@ bool LayoutPropagation::solveSmallComponents() {
       // Expensive (coalesced) writebacks are fine to retag as well: the
       // terminal collector only accepts encodings that preserve the memory
       // access pattern.
-      if (isa<StoreOp, AtomicRMWOp>(user))
+      if (isaLayoutOp<StoreOp, AtomicRMWOp>(user))
         return collectWritebackTerminal(proposal, user, value, encoding);
       return false;
     }
@@ -2286,7 +2335,7 @@ bool LayoutPropagation::solveSmallComponents() {
     if (!hasSingleUse(result))
       return false;
     Operation *user = *result.getUsers().begin();
-    if (!isa<StoreOp, AtomicRMWOp>(user))
+    if (!isaLayoutOp<StoreOp, AtomicRMWOp>(user))
       return false;
 
     Value src = cvtOp.getSrc();
@@ -2529,9 +2578,9 @@ collectUseTargets(OpOperand &use, Attribute enc,
       return;
     }
   }
-  if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+  if (hasSameLayout(user) ||
       user->hasTrait<OpTrait::Elementwise>() ||
-      isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+      isaLayoutOp<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
           ConvertLayoutOp>(user)) {
     for (Value result : user->getResults()) {
       if (!getTensorEncoding(result))
@@ -2583,16 +2632,17 @@ LayoutPropagation::getDefiningOpConversionCost(Value value,
                ? 0
                : getValueConversionCost(src, encoding);
   }
-  if (isa<LoadOp>(defOp) && isExpensiveLoadOrStore(defOp))
+  const bool isLoad = isaLayoutOp<LoadOp>(defOp);
+  if (isLoad && isExpensiveLoadOrStore(defOp))
     return 0;
 
-  if (!(defOp->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+  if (!(isLoad || hasSameLayout(defOp) ||
         defOp->hasTrait<OpTrait::Elementwise>() ||
-        isa<LoadOp, ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
-            GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(defOp)))
+        isaLayoutOp<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+                    GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(defOp)))
     return 0;
 
-  Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
+  Attribute srcEncoding = isLoad ? encoding : inferSrcEncoding(defOp, encoding);
   if (!srcEncoding)
     return 0;
 
@@ -2632,8 +2682,7 @@ int64_t LayoutPropagation::getUseConversionCost(Value value, OpOperand &use,
   // types fixed during rewrite.  A candidate that differs from the current use
   // type will need a convert on this use.
   if (targets.empty() &&
-      (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-       user->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>())) {
+      (hasSameLayout(user) || hasSameLoadStoreLayout(user))) {
     auto useType = dyn_cast<RankedTensorType>(value.getType());
     if (useType && useType.getEncoding() != encoding)
       cost += cvtUnitCost;
@@ -2841,10 +2890,10 @@ void LayoutPropagation::rewriteRegion(Region &region) {
         // baseline per-operand remap (which converts the value back).
         Attribute storeEncoding;
         if (enableSmallComponentSolving) {
-          if (auto storeOp = dyn_cast<StoreOp>(&op)) {
-            if (smallComponentPreferredEncoding.contains(storeOp.getValue())) {
-              if (auto it = layouts.find(storeOp.getValue());
-                  it != layouts.end()) {
+          if (isaLayoutOp<StoreOp>(&op)) {
+            Value stored = getStoredValue(&op);
+            if (smallComponentPreferredEncoding.contains(stored)) {
+              if (auto it = layouts.find(stored); it != layouts.end()) {
                 Attribute candidate = *it->second.encodings.begin();
                 bool allOperandsMatch =
                     llvm::all_of(op.getOpOperands(), [&](OpOperand &operand) {
@@ -3253,9 +3302,9 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
     }
   }
 #endif // __FLAGTREE_RLC_ENHANCE__
-  if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+  if (hasSameLayout(op) ||
       op->hasTrait<OpTrait::Elementwise>() ||
-      isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, GatherOp,
+      isaLayoutOp<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, GatherOp,
 #ifdef __FLAGTREE_RLC_ENHANCE__
           ConvertLayoutOp, nvidia_gpu::WarpGroupDotWaitOp>(op) ||
       (hasLayoutPropagationExtensions() && isEncodingUniformPureOp(op))) {
@@ -3363,7 +3412,7 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
 static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp) {
   constexpr int kMaxForwardDepth = 4;
   auto isLayoutTransparentUser = [](Operation *op) {
-    if (isa<ExpandDimsOp, BroadcastOp, ReshapeOp, TransOp>(op))
+    if (isaLayoutOp<ExpandDimsOp, BroadcastOp, ReshapeOp, TransOp>(op))
       return true;
     if (!op->hasTrait<OpTrait::Elementwise>() || op->getNumRegions() != 0)
       return false;
@@ -4209,12 +4258,12 @@ void LayoutRematerialization::hoistConvertDotOperand(
     // ConcatDotOperandOp is defined on logical indices, i.e. which fragment
     // element each result element is, so it commutes with a layout convert.
     return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
-           isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface,
+           isaLayoutOp<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface,
                ConcatDotOperandOp>(op) ||
            isView(op);
 #else  // __FLAGTREE_CONCAT_DOT_OPERAND__
     return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
-           isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface>(
+           isaLayoutOp<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface>(
                op) ||
            isView(op);
 #endif // __FLAGTREE_CONCAT_DOT_OPERAND__
@@ -4290,7 +4339,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     return;
 
   auto isExtOrBroadcastOp = [](Operation *op) {
-    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::ExtFOp, BroadcastOp,
+    if (isaLayoutOp<arith::ExtSIOp, arith::ExtUIOp, arith::ExtFOp, BroadcastOp,
             ExpandDimsOp>(op)) {
       return true;
     }
