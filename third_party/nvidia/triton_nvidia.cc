@@ -106,7 +106,8 @@ void init_triton_nvidia_passes_commonir(py::module &&m) {
 }
 
 void init_triton_nvidia_passes_warpir(py::module &&m) {
-  ADD_PASS_WRAPPER_0("add_coalesce", mlir::triton::warp::createWarpCoalescePass);
+  ADD_PASS_WRAPPER_1("add_coalesce", mlir::triton::warp::createWarpCoalescePass,
+                     int);
   m.def("add_to_warpir",
         [](mlir::PassManager &pm, const std::string &target, int numWarps,
            int threadsPerWarp, int numCTAs) {

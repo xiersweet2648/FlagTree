@@ -948,12 +948,18 @@ void mlir::triton::populateConvertLayoutOpToLLVMPatterns(
       [lowering = ConvertLayoutLowering{&typeConverter, targetInfo}](
           warp::ConvertLayoutOp op, warp::ConvertLayoutOp::Adaptor adaptor,
           ConversionPatternRewriter &rewriter) {
+        unsigned numWarps = lookupNumWarps(op);
         auto src = warp::asBlockedTensorType(
-            cast<RankedTensorType>(op.getSrc().getType()));
-        auto dst = warp::asBlockedTensorType(cast<RankedTensorType>(op.getType()));
+            cast<RankedTensorType>(op.getSrc().getType()), numWarps);
+        auto dst = warp::asBlockedTensorType(
+            cast<RankedTensorType>(op.getType()), numWarps);
         if (cvtNeedsSharedMemory(src, dst))
           return rewriter.notifyMatchFailure(
               op, "shared-memory conversions must lower through TritonGPU");
+        if (minimalCvtLayout(src, dst).hasInDim(
+                StringAttr::get(op.getContext(), "warp")))
+          return rewriter.notifyMatchFailure(
+              op, "cross-warp conversions must lower through TritonGPU");
         return lowering.lower(op, adaptor.getSrc(), src, dst, rewriter);
       });
 #endif

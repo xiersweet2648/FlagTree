@@ -38,6 +38,15 @@ def _copy_with_different_alignment(src, dst):
     tl.store(dst + (offset + 1), value)
 
 
+@triton.jit
+def _copy_within_four_warps(src, dst):
+    warp_tile = tl.arange(0, 4)[None, None, :] * 64
+    row = tl.arange(0, 8)[:, None, None]
+    col = tl.arange(0, 8)[None, :, None]
+    value = tl.load(src + (warp_tile + row * 8 + col + 2))
+    tl.store(dst + (warp_tile + row + col * 8 + 2), value)
+
+
 def _normalize_llir(text):
     return [line.strip() for line in text.splitlines()
             if line.strip() and not line.startswith((";", "source_filename ="))]
@@ -51,7 +60,8 @@ def _verify_round_trip(path, context):
     assert ir.parse_mlir_module(str(roundtrip), context).verify()
 
 
-@pytest.mark.parametrize("case", ["column", "shuffle", "shared"])
+@pytest.mark.parametrize("case", ["column", "shuffle", "shared", "cross-warp",
+                                  "multi-warp-shuffle"])
 def test_warpir_coalesce(monkeypatch, tmp_path, case):
     device = "cuda"
     if case == "shuffle":
@@ -59,6 +69,12 @@ def test_warpir_coalesce(monkeypatch, tmp_path, case):
         src = torch.arange(130, device=device, dtype=torch.float32)
         expected = torch.full_like(src, -1)
         expected[1:129] = src[2:]
+        kwargs = {}
+    elif case == "multi-warp-shuffle":
+        kernel = _copy_within_four_warps
+        src = torch.arange(258, device=device, dtype=torch.float32)
+        expected = torch.full_like(src, -1)
+        expected[2:] = src[2:].reshape(4, 8, 8).transpose(1, 2).contiguous().flatten()
         kwargs = {}
     else:
         kernel = _copy_2d
@@ -77,7 +93,8 @@ def test_warpir_coalesce(monkeypatch, tmp_path, case):
         monkeypatch.setattr(knobs.cache, "dir", str(tmp_path / f"{mode}-cache"))
         kernel.device_caches.clear()
         out = torch.full_like(expected, -1)
-        compiled = kernel[(1,)](src, out, num_warps=1, num_ctas=1, **kwargs)
+        num_warps = 4 if case in ("cross-warp", "multi-warp-shuffle") else 1
+        compiled = kernel[(1,)](src, out, num_warps=num_warps, num_ctas=1, **kwargs)
         results[mode] = (compiled.asm, out)
         for stage in ("ttir", "warpir", "ttgir", "llir"):
             if stage in compiled.asm:
@@ -107,14 +124,19 @@ def test_warpir_coalesce(monkeypatch, tmp_path, case):
             [operation] = [line for line in candidate["warpir"].splitlines() if opname in line]
             assert any(f", {layout}>" in operation for layout in col_layouts)
         assert "convert_layout " not in candidate["ttgir"]
-    elif case == "shuffle":
+    elif case in ("shuffle", "multi-warp-shuffle"):
         assert candidate["ttgir"].count("warp.convert_layout ") == 1
         assert "ttg.convert_layout " not in candidate["ttgir"]
         assert "@global_smem" not in candidate["llir"]
         assert "shfl.sync" in candidate["llir"]
+        if case == "multi-warp-shuffle":
+            assert "warpsPerCTA = [1, 1, 4]" in candidate["ttgir"]
     else:
         assert candidate["ttgir"].count("ttg.convert_layout ") == 1
         assert "warp.convert_layout " not in candidate["ttgir"]
         assert "@global_smem" in candidate["llir"]
+        if case == "cross-warp":
+            assert "warpsPerCTA = [4, 1]" in candidate["ttgir"]
+            assert "warpsPerCTA = [1, 4]" in candidate["ttgir"]
 
     assert _normalize_llir(candidate["llir"]) == _normalize_llir(baseline["llir"])
