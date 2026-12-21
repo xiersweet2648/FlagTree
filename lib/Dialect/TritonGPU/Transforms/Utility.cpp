@@ -1919,6 +1919,12 @@ bool comesFromLoadOrBlockArg(Value v) {
       v = cvtOp.getSrc();
       continue;
     }
+#ifdef __FLAGTREE_COMMON_IR__
+    if (auto cvtOp = dyn_cast<warp::ConvertLayoutOp>(def)) {
+      v = cvtOp.getSrc();
+      continue;
+    }
+#endif
     if (auto transOp = dyn_cast<tt::TransOp>(def)) {
       v = transOp.getSrc();
       continue;
@@ -1933,6 +1939,9 @@ bool comesFromLoadOrBlockArg(Value v) {
   // If this is problematic we can totally drop them
   Operation *def = v.getDefiningOp();
   bool fromLoad = def && isa<LoadOp, DescriptorLoadOp, DescriptorGatherOp>(def);
+#ifdef __FLAGTREE_COMMON_IR__
+  fromLoad |= def && isa<warp::LoadOp>(def);
+#endif
 #ifdef __TLE__
   bool fromSharedMemory =
       def && def->hasAttrOfType<StringAttr>("tt.memory_space") &&

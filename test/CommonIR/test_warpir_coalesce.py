@@ -47,6 +47,19 @@ def _copy_within_four_warps(src, dst):
     tl.store(dst + (warp_tile + row + col * 8 + 2), value)
 
 
+@triton.jit
+def _sum_tiles_with_loop_pointer(src, dst, cols, steps):
+    rows = tl.arange(0, 32)[:, None]
+    lanes = tl.arange(0, 32)[None, :]
+    columns = (tl.program_id(0) * 32 + lanes) % cols
+    ptrs = src + rows * 64 + columns
+    total = tl.full((32, 32), 0, tl.float32)
+    for _ in range(steps):
+        total += tl.load(ptrs).to(tl.float32)
+        ptrs += 32 * 64
+    tl.store(dst + rows * 32 + lanes, total)
+
+
 def _normalize_llir(text):
     return [line.strip() for line in text.splitlines()
             if line.strip() and not line.startswith((";", "source_filename ="))]
@@ -140,3 +153,23 @@ def test_warpir_coalesce(monkeypatch, tmp_path, case):
             assert "warpsPerCTA = [1, 4]" in candidate["ttgir"]
 
     assert _normalize_llir(candidate["llir"]) == _normalize_llir(baseline["llir"])
+
+
+def test_warpir_coalesce_loop_pointer(monkeypatch, tmp_path):
+    monkeypatch.setattr(knobs.cache, "dir", str(tmp_path / "cache"))
+    _sum_tiles_with_loop_pointer.device_caches.clear()
+    src = torch.arange(3 * 32 * 64, device="cuda", dtype=torch.float16)
+    src = src.reshape(3, 32, 64)
+    out = torch.empty((32, 32), device="cuda", dtype=torch.float32)
+    compiled = _sum_tiles_with_loop_pointer[(1,)](src, out, 64, 3, num_warps=4, num_ctas=1)
+    torch.testing.assert_close(out, src[:, :, :32].float().sum(dim=0), rtol=0, atol=0)
+
+    warp_ir = compiled.asm["warpir"]
+    assert "arith.remsi" in warp_ir
+    assert re.search(r"scf\.for [^\n]*iter_args[^\n]*tensor<32x32x!tt\.ptr<f16>, #", warp_ir)
+    [load] = [line for line in warp_ir.splitlines() if '"warp.load"' in line]
+    layouts = re.findall(
+        r"(?m)^(#\w+) = #warp\.distributed<.*elements_per_thread = \[1, 8\], order = \[1, 0\]",
+        warp_ir,
+    )
+    assert any(f", {layout}>" in load for layout in layouts), warp_ir

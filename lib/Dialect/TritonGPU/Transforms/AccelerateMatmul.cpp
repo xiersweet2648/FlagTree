@@ -24,6 +24,9 @@
  */
 
 #include "mlir/Analysis/SliceAnalysis.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/WarpIR/IR/WarpIRDialect.h"
+#endif
 #ifdef __TLE__
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #endif
@@ -60,6 +63,30 @@ namespace triton {
 namespace gpu {
 
 namespace {
+
+static Value getLayoutConversionSource(Operation *op) {
+  if (auto convert = dyn_cast_or_null<ConvertLayoutOp>(op))
+    return convert.getSrc();
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto convert = dyn_cast_or_null<warp::ConvertLayoutOp>(op))
+    return convert.getSrc();
+#endif
+  return {};
+}
+
+static Value stripLayoutConversions(Value value) {
+  while (Value source = getLayoutConversionSource(value.getDefiningOp()))
+    value = source;
+  return value;
+}
+
+static bool isLoadOrDescriptorLoad(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa_and_nonnull<warp::LoadOp>(op))
+    return true;
+#endif
+  return isa_and_nonnull<LoadOp, DescriptorLoadOp>(op);
+}
 
 #ifdef __TLE__
 static Value getWarpSpecializeCapture(Value value) {
@@ -227,7 +254,8 @@ warpsPerTileV3(DotOpInterface dotOp, const ArrayRef<int64_t> shape,
                int numWarps, const SmallVector<unsigned, 3> &instrShape) {
 #ifdef __TLE__
   auto isChainWrapper = [](Operation *op) {
-    return isa<ConvertLayoutOp, arith::TruncFOp, arith::ExtFOp>(op);
+    return getLayoutConversionSource(op) ||
+           isa<arith::TruncFOp, arith::ExtFOp>(op);
   };
 
   auto hasDirectABChainedDotUser = [&](Value v) {
@@ -292,9 +320,7 @@ getSharedMemoryMMAOperand(Value v, mlir::PatternRewriter &rewriter, int opIdx,
                           bool forceTranspose = false,
                           Operation *op = nullptr /*only for diagnostic*/) {
   OpBuilder::InsertionGuard g(rewriter);
-  Value arg = v;
-  while (auto cvtOp = arg.getDefiningOp<ConvertLayoutOp>())
-    arg = cvtOp.getSrc();
+  Value arg = stripLayoutConversions(v);
   auto argType = cast<RankedTensorType>(arg.getType());
   assert(argType.getEncoding() && "unexpected tensor type");
   auto order = getOrderForMemory(argType);
@@ -393,10 +419,13 @@ getWarpsPerTile(DotOpInterface dotOp, const ArrayRef<int64_t> shape,
 }
 
 static bool bwdFilter(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (isa<warp::BroadcastOp>(op))
+    return true;
+#endif
   return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
-         isView(op) ||
-         isa<Fp4ToFpOp, LoadOp, DescriptorLoadOp, BroadcastOp, ConvertLayoutOp>(
-             op);
+         isView(op) || isa<Fp4ToFpOp, BroadcastOp>(op) ||
+         isLoadOrDescriptorLoad(op) || getLayoutConversionSource(op);
 }
 
 // Finds the bitwidth with which the value x is loaded
@@ -415,7 +444,7 @@ static int computeOrigBitWidth(Value x) {
 
   int origBitWidth = getElementTypeOrSelf(x).getIntOrFloatBitWidth();
   for (auto op : slice) {
-    if (isa<LoadOp, DescriptorLoadOp>(op)) {
+    if (isLoadOrDescriptorLoad(op)) {
       if (auto tensorTy =
               dyn_cast<RankedTensorType>(op->getResultTypes().front())) {
         origBitWidth =
@@ -601,12 +630,9 @@ static bool canUseTwoCTAs(triton::DotOp dotOp) {
   // minimum size supported by 2CTAs mmav5.
   if (m < 64 || n < 32)
     return false;
-  Value b = dotOp.getB();
-  // Skip convert layouts.
-  while (auto cvtOp = b.getDefiningOp<ConvertLayoutOp>())
-    b = cvtOp.getSrc();
-  return llvm::isa_and_nonnull<triton::LoadOp, triton::DescriptorLoadOp,
-                               triton::DescriptorGatherOp>(b.getDefiningOp());
+  Operation *load = stripLayoutConversions(dotOp.getB()).getDefiningOp();
+  return isLoadOrDescriptorLoad(load) ||
+         isa_and_nonnull<DescriptorGatherOp>(load);
 }
 
 static DistributedEncodingTrait
@@ -630,11 +656,10 @@ replaceCTALayout(DistributedEncodingTrait layout,
 static Value splitBOperand(Value b, mlir::PatternRewriter &rewriter) {
   OpBuilder::InsertionGuard g(rewriter);
   MLIRContext *ctx = b.getContext();
-  while (auto cvtOp = b.getDefiningOp<ConvertLayoutOp>())
-    b = cvtOp.getSrc();
+  b = stripLayoutConversions(b);
   auto loadOp = b.getDefiningOp();
-  assert((isa<triton::LoadOp, triton::DescriptorLoadOp,
-              triton::DescriptorGatherOp>(loadOp)) &&
+  assert((isLoadOrDescriptorLoad(loadOp) ||
+          isa_and_nonnull<DescriptorGatherOp>(loadOp)) &&
          "expected LoadOp");
   RankedTensorType bType = cast<RankedTensorType>(b.getType());
   auto currentLayout = cast<DistributedEncodingTrait>(bType.getEncoding());
@@ -755,19 +780,16 @@ Value addSmemStageToScaleLoad(Value scale, mlir::PatternRewriter &rewriter) {
   auto op = scale.getDefiningOp();
   Operation *loadConsumer = nullptr;
 
-  if (!op)
-    return scale;
-
-  while (!isa<LoadOp, DescriptorLoadOp>(op)) {
+  while (op && !isLoadOrDescriptorLoad(op)) {
     if (auto reshape = dyn_cast<ReshapeOp>(op)) {
       op = reshape.getSrc().getDefiningOp();
       loadConsumer = reshape;
     } else if (auto trans = dyn_cast<TransOp>(op)) {
       op = trans.getSrc().getDefiningOp();
       loadConsumer = trans;
-    } else if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
-      op = cvt.getSrc().getDefiningOp();
-      loadConsumer = cvt;
+    } else if (Value source = getLayoutConversionSource(op)) {
+      loadConsumer = op;
+      op = source.getDefiningOp();
     } else {
       // Unrecognized pattern, bail out. In practice, this implies that MMA
       // pipelining will not apply to the scaled dot op, since scales will not
@@ -775,6 +797,8 @@ Value addSmemStageToScaleLoad(Value scale, mlir::PatternRewriter &rewriter) {
       return scale;
     }
   }
+  if (!op)
+    return scale;
 
   auto scaleAfterLoad = op->getResult(0);
   auto scaleSmemAlloc =
