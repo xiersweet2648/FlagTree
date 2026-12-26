@@ -64,6 +64,7 @@
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include <optional>
 #endif // __FLAGTREE_RLC_ENHANCE__
+#include <utility>
 
 namespace mlir::triton::gpu {
 
@@ -130,6 +131,42 @@ static bool hasSameLoadStoreLayout(Operation *op) {
     return true;
 #endif
   return op->hasTrait<OpTrait::SameLoadStoreOperandsEncoding>();
+}
+#endif
+
+#if defined(__FLAGTREE_RLC_ENHANCE__) || defined(__TLE__)
+static Value getStoredValue(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getValue();
+#endif
+  return cast<StoreOp>(op).getValue();
+}
+
+static Value getStoreMask(Operation *op) {
+#ifdef __FLAGTREE_COMMON_IR__
+  if (auto store = dyn_cast<warp::StoreOp>(op))
+    return store.getMask();
+#endif
+  return cast<StoreOp>(op).getMask();
+}
+
+struct WritebackOperands {
+  OpOperand &ptr;
+  OpOperand &value;
+  OpOperand *mask;
+};
+
+static WritebackOperands getWritebackOperands(Operation *op) {
+  unsigned ptrIndex = 0;
+  unsigned valueIndex = 1;
+#ifdef __FLAGTREE_COMMON_IR__
+  // warp.store prints and stores the value before the pointer.
+  if (isa<warp::StoreOp>(op))
+    std::swap(ptrIndex, valueIndex);
+#endif
+  return {op->getOpOperand(ptrIndex), op->getOpOperand(valueIndex),
+          op->getNumOperands() > 2 ? &op->getOpOperand(2) : nullptr};
 }
 #endif
 
@@ -513,12 +550,8 @@ bool isLayoutAnchor(Operation *op) {
 #endif
   if (isa<DescriptorOpInterface>(op))
     return true;
-  if (isa<LoadOp, StoreOp>(op))
+  if (isaLayoutOp<LoadOp, StoreOp>(op))
     return isExpensiveLoadOrStore(op);
-#ifdef __FLAGTREE_COMMON_IR__
-  if (isa<warp::LoadOp, warp::StoreOp>(op))
-    return isExpensiveLoadOrStore(op);
-#endif
   if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
           AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
     return true;
@@ -602,7 +635,8 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
         // encoding.
         dstEncoding = encoding;
       } else {
-        dstEncoding = inferDstEncoding(op, encoding);
+        dstEncoding = isaLayoutOp<LoadOp>(op) ? encoding
+                                             : inferDstEncoding(op, encoding);
       }
       if (dstEncoding) {
         auto &layoutInfo = layouts[value];
@@ -834,7 +868,7 @@ Attribute LayoutPropagation::getProposalEncoding(const Proposal &proposal,
   // model sees the convert that will materialize on the real boundary.
   Operation *defOp = value.getDefiningOp();
   bool isLoadOrStore =
-      defOp && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
+      defOp && isaLayoutOp<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
   for (Attribute encoding : info.encodings) {
     if ((isLoadOrStore && isa<BlockedEncodingAttr>(encoding)) ||
         (!isLoadOrStore && isa<MmaEncodingTrait>(encoding)))
@@ -902,7 +936,7 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   }
   if (isSmallComponentForbiddenOp(defOp))
     return false;
-  if (isa<StoreOp>(defOp))
+  if (isaLayoutOp<StoreOp>(defOp))
     return false;
   if (auto forOp = dyn_cast<scf::ForOp>(defOp)) {
     auto result = dyn_cast<OpResult>(target);
@@ -926,33 +960,30 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
                depth - 1, stopAtConvertSrc, allowBlockArgs);
   }
 
-  if (auto loadOp = dyn_cast<LoadOp>(defOp)) {
+  if (isaLayoutOp<LoadOp>(defOp)) {
     // Retag an expensive (coalesced) load only when the new layout keeps its
     // global access pattern (same fastest dimension, no lost contiguity). An
     // access with no contiguity to preserve may reorder freely, but only
     // outside loops: reshaping a loop-resident scatter stream degrades it.
     if (isExpensiveLoadOrStore(defOp)) {
-      auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
-      auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
+      Value ptr = getMemAccessPtr(defOp);
+      auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
+      auto resultType = dyn_cast<RankedTensorType>(defOp->getResult(0).getType());
       bool inLoop = defOp->getParentOfType<scf::ForOp>() != nullptr ||
                     defOp->getParentOfType<scf::WhileOp>() != nullptr;
       if (!preservesWritebackMemoryAccess(ptrType, resultType, encoding,
                                           /*allowNarrowerContiguity=*/false) &&
-          (inLoop ||
-           !isOrderIndifferentAccess(axisInfoAnalysis, loadOp.getPtr())))
+          (inLoop || !isOrderIndifferentAccess(axisInfoAnalysis, ptr)))
         return false;
     }
-    Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
-    if (!srcEncoding)
-      return false;
-    for (OpOperand &operand : loadOp->getOpOperands()) {
+    for (OpOperand &operand : defOp->getOpOperands()) {
       Value operandValue = operand.get();
       if (!isa<RankedTensorType>(operandValue.getType()))
         continue;
       if (operandValue.getDefiningOp() &&
           isLayoutAnchor(operandValue.getDefiningOp()))
         return false;
-      if (!collectProducerClosure(proposal, operandValue, srcEncoding,
+      if (!collectProducerClosure(proposal, operandValue, encoding,
                                   depth - 1, stopAtConvertSrc, allowBlockArgs))
         return false;
     }
@@ -1224,9 +1255,9 @@ static bool isCoalescedLoadCopyValue(Value value, int depth) {
   Operation *def = value.getDefiningOp();
   if (!def)
     return false;
-  if (isa<LoadOp>(def))
+  if (isaLayoutOp<LoadOp>(def))
     return isExpensiveLoadOrStore(def);
-  if (isa<ConvertLayoutOp>(def))
+  if (isaLayoutOp<ConvertLayoutOp>(def))
     return isCoalescedLoadCopyValue(def->getOperand(0), depth - 1);
   bool isCheapCopyOp =
       (def->hasTrait<OpTrait::Elementwise>() || isa<BitcastOp>(def)) &&
@@ -1271,11 +1302,10 @@ static bool proposalStoresOnlyLoadCopies(
   bool sawStore = false;
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
-      auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
+      if (!isaLayoutOp<StoreOp>(user))
         continue;
       sawStore = true;
-      if (!isCoalescedLoadCopyValue(storeOp.getValue(), kMaxLoadCopyDepth))
+      if (!isCoalescedLoadCopyValue(getStoredValue(user), kMaxLoadCopyDepth))
         return false;
     }
   }
@@ -1290,14 +1320,13 @@ bool LayoutPropagation::proposalAmplifiesScatterStore(
     const Proposal &proposal) const {
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
-      auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
+      if (!isaLayoutOp<StoreOp>(user))
         continue;
-      auto ptrType = dyn_cast<RankedTensorType>(storeOp.getPtr().getType());
+      Value ptr = getMemAccessPtr(user);
+      auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
       if (!ptrType || !ptrType.getEncoding())
         continue;
-      Attribute targetEncoding =
-          getProposalEncoding(proposal, storeOp.getPtr());
+      Attribute targetEncoding = getProposalEncoding(proposal, ptr);
       if (!targetEncoding || targetEncoding == ptrType.getEncoding())
         continue;
       unsigned targetContig =
@@ -1309,7 +1338,7 @@ bool LayoutPropagation::proposalAmplifiesScatterStore(
       // for at least the new per-thread width.
       int64_t realContig = 1;
       if (axisInfoAnalysis) {
-        if (AxisInfo *info = axisInfoAnalysis->getAxisInfo(storeOp.getPtr())) {
+        if (AxisInfo *info = axisInfoAnalysis->getAxisInfo(ptr)) {
           SmallVector<unsigned> order = getOrderForMemory(ptrType);
           if (!order.empty())
             realContig = std::min<int64_t>(info->getContiguity(order.front()),
@@ -1333,14 +1362,13 @@ bool LayoutPropagation::proposalDecoalescesContiguousStore(
     return false;
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
-      auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
+      if (!isaLayoutOp<StoreOp>(user))
         continue;
-      auto ptrType = dyn_cast<RankedTensorType>(storeOp.getPtr().getType());
+      Value ptr = getMemAccessPtr(user);
+      auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
       if (!ptrType || !ptrType.getEncoding())
         continue;
-      Attribute targetEncoding =
-          getProposalEncoding(proposal, storeOp.getPtr());
+      Attribute targetEncoding = getProposalEncoding(proposal, ptr);
       if (!targetEncoding || targetEncoding == ptrType.getEncoding())
         continue;
       unsigned targetContig =
@@ -1351,7 +1379,7 @@ bool LayoutPropagation::proposalDecoalescesContiguousStore(
       SmallVector<unsigned> order = getOrderForMemory(ptrType);
       if (order.empty())
         continue;
-      AxisInfo *info = axisInfoAnalysis->getAxisInfo(storeOp.getPtr());
+      AxisInfo *info = axisInfoAnalysis->getAxisInfo(ptr);
       if (!info)
         continue;
       // Only a store contiguous past the current width was coalesced; a scatter
@@ -1362,7 +1390,7 @@ bool LayoutPropagation::proposalDecoalescesContiguousStore(
         continue;
       // If the alignment backs the wider width the store still vectorizes; only
       // a width past the alignment decoalesces it.
-      unsigned align = axisInfoAnalysis->getAlignment(storeOp.getPtr());
+      unsigned align = axisInfoAnalysis->getAlignment(ptr);
       if (int64_t(targetContig) > int64_t(align))
         return true;
     }
@@ -1593,11 +1621,12 @@ bool LayoutPropagation::commitProposal(const Proposal &proposal) {
 
 static bool isBackwardPropagationBoundaryOp(Operation *op) {
   return isLayoutAnchor(op) ||
-         isa<LoadOp, LocalLoadOp, DotOp, DotScaledOp, AtomicRMWOp, AtomicCASOp,
-             nvidia_gpu::WarpGroupDotOp, nvidia_gpu::WarpGroupDotWaitOp,
-             nvidia_gpu::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
-             ReduceOp, scf::ForOp, scf::WhileOp, scf::IfOp, ReshapeOp, TransOp,
-             JoinOp, SplitOp, GatherOp>(op);
+         isaLayoutOp<LoadOp, LocalLoadOp, DotOp, DotScaledOp, AtomicRMWOp,
+                     AtomicCASOp, nvidia_gpu::WarpGroupDotOp,
+                     nvidia_gpu::WarpGroupDotWaitOp, nvidia_gpu::TMEMLoadOp,
+                     DescriptorLoadOp, DescriptorGatherOp, ReduceOp, scf::ForOp,
+                     scf::WhileOp, scf::IfOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+                     GatherOp>(op);
 }
 
 static bool isBackwardPropagationBoundaryValue(Value value) {
@@ -1909,7 +1938,7 @@ static bool isSmallComponentRetaggable(Value value) {
     return false;
   if (isSmallComponentForbiddenOp(defOp))
     return false;
-  if (isa<LoadOp, StoreOp>(defOp) && isExpensiveLoadOrStore(defOp))
+  if (isaLayoutOp<LoadOp, StoreOp>(defOp) && isExpensiveLoadOrStore(defOp))
     return false;
   if (auto gatherOp = dyn_cast<GatherOp>(defOp))
     return !gatherOp.getEfficientLayout();
@@ -1987,22 +2016,6 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
   unsigned elementBits =
       elementType.isIntOrFloat() ? elementType.getIntOrFloatBitWidth() : 0;
   return targetContig * elementBits >= 32;
-}
-
-static Value getStoredValue(Operation *op) {
-#ifdef __FLAGTREE_COMMON_IR__
-  if (auto store = dyn_cast<warp::StoreOp>(op))
-    return store.getValue();
-#endif
-  return cast<StoreOp>(op).getValue();
-}
-
-static Value getStoreMask(Operation *op) {
-#ifdef __FLAGTREE_COMMON_IR__
-  if (auto store = dyn_cast<warp::StoreOp>(op))
-    return store.getMask();
-#endif
-  return cast<StoreOp>(op).getMask();
 }
 
 static bool preservesStoreMemoryAccess(Operation *store,
@@ -2730,7 +2743,7 @@ void LayoutPropagation::resolveConflicts() {
         !shouldUseCostBasedResolution(info)) {
       Attribute encoding = *info.encodings.begin();
       bool isLoadOrStore =
-          defOp && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
+          defOp && isaLayoutOp<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
       for (Attribute e : info.encodings) {
         if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
             (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
@@ -2777,7 +2790,7 @@ void LayoutPropagation::resolveConflicts() {
         bestEncoding = currentEncoding;
       } else {
         bool isLoadOrStore =
-            defOp && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
+            defOp && isaLayoutOp<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
         for (Attribute e : tied) {
           if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
               (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
@@ -2808,7 +2821,7 @@ void LayoutPropagation::resolveConflicts() {
     // TODO: add a proper heuristic.
     Attribute encoding = *info.encodings.begin();
     bool isLoadOrStore =
-        op && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(op);
+        op && isaLayoutOp<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(op);
     for (Attribute e : info.encodings) {
       if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
           (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
@@ -3013,13 +3026,16 @@ Operation *LayoutPropagation::cloneElementwise(OpBuilder &rewriter,
       if (!ty)
         continue;
       auto enc = ty.getEncoding();
-      if (inferDstEncoding(op, enc) == encoding) {
+      Attribute dstEncoding =
+          isaLayoutOp<LoadOp>(op) ? enc : inferDstEncoding(op, enc);
+      if (dstEncoding == encoding) {
         operandEnc = enc;
         break;
       }
     }
     if (!operandEnc)
-      operandEnc = inferSrcEncoding(op, encoding);
+      operandEnc = isaLayoutOp<LoadOp>(op) ? encoding
+                                           : inferSrcEncoding(op, encoding);
     assert(operandEnc);
   }
 
@@ -3290,7 +3306,7 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
   // path below has no transfer function for a load and would hit the fatal
   // error.
   if (enableCostBasedResolution) {
-    if (auto loadOp = dyn_cast<LoadOp>(op)) {
+    if (isaLayoutOp<LoadOp>(op)) {
       Operation *newOp = rewriter.clone(*op);
       for (OpOperand &operand : op->getOpOperands()) {
         Value oldOperand = operand.get();
@@ -3331,7 +3347,7 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
 }
 
 bool canBeRemat(Operation *op) {
-  if (isa<LoadOp, StoreOp>(op))
+  if (isaLayoutOp<LoadOp, StoreOp>(op))
     return !isExpensiveLoadOrStore(op);
   if (isa<AtomicRMWOp, AtomicCASOp, DotOp>(op))
     return false;
@@ -3352,18 +3368,18 @@ bool canBeRemat(Operation *op) {
 // duplicate must keep the access pattern (see isOrderIndifferentAccess).
 static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
                                        ModuleAxisInfoAnalysis *axisInfo) {
-  auto loadOp = dyn_cast<LoadOp>(op);
-  if (!loadOp || !encoding)
+  if (!isaLayoutOp<LoadOp>(op) || !encoding)
     return false;
+  Value ptr = getMemAccessPtr(op);
 #ifdef __TLE__
   // A load from a TLE cluster remote pointer lowers to a vectorized
   // shared::cluster load; duplicating or retagging it corrupts that access, so
   // it is never duplicable (see valueOnTleRemotePointerPath).
-  if (valueOnTleRemotePointerPath(loadOp.getPtr()))
+  if (valueOnTleRemotePointerPath(ptr))
     return false;
 #endif // __TLE__
-  auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
-  auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
+  auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
+  auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
   if (!ptrType || !resultType)
     return false;
   Type elementType = resultType.getElementType();
@@ -3404,7 +3420,7 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
   // The order-indifference relaxation is limited to straight-line code: for a
   // loop-resident scatter load the retag reshapes every iteration's request
   // stream together with the loop-carried accumulator, degrading the access.
-  return !inLoop && isOrderIndifferentAccess(axisInfo, loadOp.getPtr());
+  return !inLoop && isOrderIndifferentAccess(axisInfo, ptr);
 }
 
 // A remat must eliminate a layout boundary, not relocate it. If the convert's
@@ -3675,8 +3691,39 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
     return Value();
   };
 
+#ifdef __FLAGTREE_COMMON_IR__
+  // The shared slice walker does not infer an encoding through warp.load.
+  // Resume the slice at its tensor operands with the load's requested layout.
+  SetVector<Operation *> warpLoads;
+  auto stopAtWarpLoad = [&](Operation *op) {
+    if (stopPropagation && stopPropagation(op))
+      return true;
+    if (!isa<warp::LoadOp>(op))
+      return false;
+    warpLoads.insert(op);
+    return true;
+  };
+  auto collectSlice = [&](OpOperand &operand, Attribute encoding) {
+    return mlir::getConvertBackwardSlice(operand, slice, encoding, layout,
+                                         stopAtWarpLoad, getExistingConversion);
+  };
+  if (failed(collectSlice(root, rootEncoding)))
+    return failure();
+  for (unsigned i = 0; i < warpLoads.size(); ++i) {
+    Operation *load = warpLoads[i];
+    Attribute encoding = layout.lookup(load->getResult(0));
+    for (OpOperand &operand : llvm::reverse(load->getOpOperands())) {
+      auto type = dyn_cast<RankedTensorType>(operand.get().getType());
+      if (type && type.getEncoding() != encoding &&
+          failed(collectSlice(operand, encoding)))
+        return failure();
+    }
+  }
+  return success();
+#else
   return mlir::getConvertBackwardSlice(root, slice, rootEncoding, layout,
                                        stopPropagation, getExistingConversion);
+#endif
 }
 
 LogicalResult LayoutRematerialization::getRematerializableSlice(
@@ -4012,12 +4059,11 @@ void LayoutRematerialization::backwardRematerialization(
 // pattern and the address/mask chains are pure index/mask math (no loads,
 // reductions, anchors or block arguments).
 
-// A global writeback shares the (ptr, value, mask?) operand layout between
-// tt.store and tt.atomic_rmw, and requires all its tensor operands to use one
+// A global writeback requires all its tensor operands to use one
 // encoding. An atomic qualifies only when its result is unused, so changing
 // the result encoding has no consumers to disturb.
 static bool isGlobalWritebackOp(Operation *op) {
-  if (isa<StoreOp>(op))
+  if (isaLayoutOp<StoreOp>(op))
     return true;
   if (auto atomicOp = dyn_cast<AtomicRMWOp>(op))
     return atomicOp.getResult().use_empty();
@@ -4028,8 +4074,8 @@ bool LayoutRematerialization::rematerializeWritebackLayout(
     Operation *writebackOp) {
   // The written value must be produced by a convert_layout, otherwise there is
   // no writeback conversion to eliminate.
-  OpOperand &ptrOperand = writebackOp->getOpOperand(0);
-  OpOperand &valueOperand = writebackOp->getOpOperand(1);
+  auto [ptrOperand, valueOperand, maskOperand] =
+      getWritebackOperands(writebackOp);
   auto valueConvert = valueOperand.get().getDefiningOp<ConvertLayoutOp>();
   if (!valueConvert)
     return false;
@@ -4090,16 +4136,11 @@ bool LayoutRematerialization::rematerializeWritebackLayout(
         return false;
       Operation *def = v.getDefiningOp();
       if (!def || def->getNumRegions() != 0 || isLayoutAnchor(def) ||
-          isa<LoadOp, LocalLoadOp, ReduceOp, ConvertLayoutOp>(def))
+          isaLayoutOp<LoadOp, LocalLoadOp, ReduceOp, ConvertLayoutOp>(def))
         return false;
     }
     return true;
   };
-
-  // The writeback operands are [ptr, value, mask?]; the mask is optional.
-  OpOperand *maskOperand = writebackOp->getNumOperands() > 2
-                               ? &writebackOp->getOpOperand(2)
-                               : nullptr;
 
   SetVector<Value> ptrSlice, maskSlice;
   DenseMap<Value, Attribute> ptrLayout, maskLayout;
@@ -4291,7 +4332,8 @@ void LayoutRematerialization::hoistConvertDotOperand(
   OpBuilder builder(convertOp.getContext());
   SetVector<Value> innerSlice;
   for (Value v : slice) {
-    if (!v.getDefiningOp()) {
+    Operation *def = v.getDefiningOp();
+    if (!def) {
       LLVM_DEBUG(
           { DBGS() << "  Block arguments not supported. Got " << v << "\n"; });
       return;
@@ -4299,9 +4341,8 @@ void LayoutRematerialization::hoistConvertDotOperand(
 
     // We expect the leaves of the slice to be Load, DescriptorLoad or
     // arith::Constant This could be generalised if necessary
-    if (!isa<LoadOp, DescriptorLoadOp>(v.getDefiningOp())) {
-      auto op = v.getDefiningOp();
-      if (isa<arith::ConstantOp>(op) || noDataMovement(op)) {
+    if (!isaLayoutOp<LoadOp, DescriptorLoadOp>(def)) {
+      if (isa<arith::ConstantOp>(def) || noDataMovement(def)) {
         innerSlice.insert(v);
         continue;
       } else {
@@ -4312,15 +4353,14 @@ void LayoutRematerialization::hoistConvertDotOperand(
         return;
       }
     }
-    Operation *loadOp = v.getDefiningOp();
-    builder.setInsertionPointAfter(loadOp);
-    auto type = dyn_cast<RankedTensorType>(loadOp->getResult(0).getType());
+    builder.setInsertionPointAfter(def);
+    auto type = dyn_cast<RankedTensorType>(def->getResult(0).getType());
     if (!type)
       continue;
-    auto newType = type.cloneWithEncoding(layout[loadOp->getResult(0)]);
+    auto newType = type.cloneWithEncoding(layout[def->getResult(0)]);
     auto newConvertOp = ConvertLayoutOp::create(builder, convertOp.getLoc(),
-                                                newType, loadOp->getResult(0));
-    mapping.map(loadOp->getResult(0), newConvertOp.getResult());
+                                                newType, def->getResult(0));
+    mapping.map(def->getResult(0), newConvertOp.getResult());
   }
 
   if (innerSlice.empty()) {
@@ -4618,13 +4658,16 @@ bool rematerializeStoreLayoutDemands(ModuleOp module) {
   IRRewriter rewriter(module.getContext());
   DominanceInfo dominance(module);
 
-  SmallVector<StoreOp> stores;
-  module.walk([&](StoreOp store) { stores.push_back(store); });
+  SmallVector<Operation *> stores;
+  module.walk([&](Operation *op) {
+    if (isaLayoutOp<StoreOp>(op))
+      stores.push_back(op);
+  });
 
-  for (StoreOp store : stores) {
+  for (Operation *store : stores) {
     if (!store || !store->getBlock())
       continue;
-    auto valueConvert = store.getValue().getDefiningOp<ConvertLayoutOp>();
+    auto valueConvert = getStoredValue(store).getDefiningOp<ConvertLayoutOp>();
     if (!valueConvert)
       continue;
     auto targetTy = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
@@ -4635,14 +4678,14 @@ bool rematerializeStoreLayoutDemands(ModuleOp module) {
 
     Operation *rollbackPrevious = store->getPrevNode();
     EncodingRematerializationCache cache;
-    auto ptr = rematerializeWithEncoding(rewriter, store, store.getPtr(),
-                                         targetTy.getEncoding(), cache,
-                                         dominance, policy);
+    auto ptr = rematerializeWithEncoding(
+        rewriter, store, getMemAccessPtr(store), targetTy.getEncoding(), cache,
+        dominance, policy);
     if (failed(ptr))
       continue;
 
     Value mask;
-    if (Value oldMask = store.getMask()) {
+    if (Value oldMask = getStoreMask(store)) {
       auto rematMask = rematerializeWithEncoding(rewriter, store, oldMask,
                                                  targetTy.getEncoding(), cache,
                                                  dominance, policy);
@@ -4653,10 +4696,11 @@ bool rematerializeStoreLayoutDemands(ModuleOp module) {
       mask = *rematMask;
     }
 
-    store.getPtrMutable().assign(*ptr);
-    store.getValueMutable().assign(valueConvert.getSrc());
+    auto [ptrOperand, valueOperand, maskOperand] = getWritebackOperands(store);
+    ptrOperand.set(*ptr);
+    valueOperand.set(valueConvert.getSrc());
     if (mask)
-      store.getMaskMutable().assign(mask);
+      maskOperand->set(mask);
     if (valueConvert->use_empty())
       valueConvert.erase();
     changed = true;
