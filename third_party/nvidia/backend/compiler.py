@@ -301,6 +301,7 @@ class CUDABackend(BaseBackend):
             nvidia.passes.warpir.add_to_warpir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
             if opt.num_ctas == 1:
                 nvidia.passes.warpir.add_coalesce(pm, opt.num_warps)
+                nvidia.passes.warpir.add_remove_layout_conversions(pm)
         pm.run(mod, 'make_warpir')
         return mod
 
